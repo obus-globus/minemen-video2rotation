@@ -71,3 +71,13 @@ def static_overlay_mask(gray: np.ndarray) -> np.ndarray:
     unchanged = np.mean(diffs[moving] <= 2, axis=0)
     static = (unchanged > 0.85).astype(np.uint8)
     return cv2.dilate(static, np.ones((5, 5), np.uint8)) > 0
+
+
+def hud_mask(gray: np.ndarray) -> np.ndarray:
+    """Screen-fixed overlays only (text, icons, crosshair): static pixels that also have sharp edges in
+    the temporal median. Unlike static_overlay_mask, flat scene areas are not included."""
+    static = static_overlay_mask(gray)
+    idx = np.linspace(0, len(gray) - 1, min(len(gray), 200)).astype(int)
+    med = np.median(np.stack([gray[i] for i in idx]), 0).astype(np.uint8)
+    edges = cv2.morphologyEx(med, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 15
+    return cv2.dilate((static & edges).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0

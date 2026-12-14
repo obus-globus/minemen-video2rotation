@@ -79,3 +79,52 @@ def plot(out: Path, t, yaw, pitch, title: str, fov: float, absolute: bool):
     ax.set_title(f"Aim path (crosshair direction) — {title}", loc="left", fontsize=12, fontweight="bold")
     fig.savefig(out / "aim_path.png", dpi=130, bbox_inches="tight", facecolor=SURFACE)
     plt.close(fig)
+
+
+def plot_stats(out: Path, shots: list[dict], stats: dict):
+    """Small multiples: distribution of each per-shot metric (median marked) + flick distance vs time."""
+    panels = [
+        ("time_to_target_ms", "Time to target (ms)"),
+        ("dwell_before_click_ms", "On target before click (ms)"),
+        ("overshoot_past_center_deg", "Overshoot past target centre (deg)"),
+        ("click_error_deg", "Click distance from centre (deg)"),
+        ("interval_ms", "Time per target (ms)"),
+        ("peak_speed_dps", "Peak flick speed (deg/s)"),
+    ]
+    fig, axes = plt.subplots(2, 4, figsize=(15, 7), facecolor=SURFACE,
+                             gridspec_kw={"hspace": 0.45, "wspace": 0.3})
+    flat = axes.ravel()
+    for ax, (key, label) in zip(flat, panels):
+        _style(ax)
+        v = np.array([s[key] for s in shots if s[key] is not None], float)
+        if len(v):
+            ax.hist(v, bins=20, color=YAW, edgecolor=SURFACE, linewidth=1.5)
+            m = np.median(v)
+            ax.axvline(m, color=TEXT, linewidth=1)
+            ax.text(m, ax.get_ylim()[1] * 0.97, f" median {m:.0f}" if m >= 10 else f" median {m:.2f}",
+                    va="top", ha="left", fontsize=9, color=TEXT)
+        ax.set_title(label, loc="left", fontsize=10, color=TEXT)
+    ax = flat[6]
+    _style(ax)
+    d = np.array([s["flick_distance_deg"] for s in shots], float)
+    tt = np.array([np.nan if s["time_to_target_ms"] is None else s["time_to_target_ms"] for s in shots], float)
+    ax.scatter(d, tt, s=18, color=YAW, edgecolor=SURFACE, linewidth=0.8)
+    ax.set_title("Time to target vs flick distance", loc="left", fontsize=10, color=TEXT)
+    ax.set_xlabel("Flick distance (deg)", fontsize=9)
+    ax.set_ylabel("ms", fontsize=9)
+    ax = flat[7]
+    ax.axis("off")
+    lines = [f"Hits: {stats['hits']}"]
+    if stats.get("clicks") is not None:
+        lines += [f"Clicks: {stats['clicks']}  (missed {stats['missed_clicks']})",
+                  f"Accuracy: {100 * stats['accuracy']:.0f}%" if "accuracy" in stats else "",
+                  f"Hits/s: {stats.get('hits_per_second', '')}",
+                  f"Click→hit shown: {stats['click_to_hit_latency_ms_median']} ms"]
+    lines += [f"On target at click: {100 * stats['share_on_target_at_click']:.0f}%",
+              f"Overshot target edge: {100 * stats['share_overshot_edge']:.0f}% of flicks",
+              f"Target radius: {stats['median']['target_radius_deg']}°",
+              f"Clicks timed from: {stats['click_source']}"]
+    ax.text(0, 1, "\n".join(x for x in lines if x), va="top", fontsize=10.5, color=TEXT, linespacing=1.7)
+    fig.suptitle("Aim statistics per target", x=0.06, ha="left", fontsize=13, fontweight="bold")
+    fig.savefig(out / "stats.png", dpi=120, bbox_inches="tight", facecolor=SURFACE)
+    plt.close(fig)
