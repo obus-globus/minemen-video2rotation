@@ -116,10 +116,14 @@ def plot_stats(out: Path, shots: list[dict], stats: dict):
     ax.axis("off")
     lines = [f"Hits: {stats['hits']}"]
     if stats.get("clicks") is not None:
-        lines += [f"Clicks: {stats['clicks']}  (missed {stats['missed_clicks']})",
-                  f"Accuracy: {100 * stats['accuracy']:.0f}%" if "accuracy" in stats else "",
-                  f"Hits/s: {stats.get('hits_per_second', '')}",
-                  f"Click→hit shown: {stats['click_to_hit_latency_ms_median']} ms"]
+        overlay = stats["click_source"] == "keystroke overlay"
+        lines += [f"{'Clicks' if overlay else 'Visible swings'}: {stats['clicks']}"
+                  f"  (no hit: {stats['missed_clicks']}{'' if overlay else ', lower bound'})"]
+        if "accuracy" in stats:
+            lines += [f"Accuracy: {100 * stats['accuracy']:.0f}%", f"Hits/s: {stats.get('hits_per_second', '')}"]
+        if not overlay:
+            lines += [f"Hits with a visible swing: {stats['hits_with_seen_click']}"]
+        lines += [f"Click → hit visible: {stats['click_to_hit_latency_ms_median']} ms"]
     lines += [f"On target at click: {100 * stats['share_on_target_at_click']:.0f}%",
               f"Overshot target edge: {100 * stats['share_overshot_edge']:.0f}% of flicks",
               f"Target radius: {stats['median']['target_radius_deg']}°",

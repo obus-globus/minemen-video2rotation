@@ -4,8 +4,10 @@ Targets are coloured blobs that are static in the world (Minecraft aim-trainer c
 camera rotation, each detection becomes a world direction, so detections of the same target link up
 even across occlusion, and a target that vanishes while in view under the crosshair counts as hit.
 
-Clicks come from a keystroke-overlay mouse box when there is one (--lmb-box); otherwise the hit
-registration time is used as the click time (it lags the real click by the server round trip).
+Clicks come from a keystroke-overlay mouse box when there is one (--lmb-box), else from the
+first-person arm swing (each swing start = an attack sent one tick earlier; clicks in the first half of
+a running swing don't restart it and stay invisible). Hits without a seen click get click = hit - the
+measured click->hit delay.
 
 usage: vrot-stats VIDEO OUTDIR [--lmb-box x0,y0,x1,y1] [--target-hsv h0,h1,s0,v0]
 """
@@ -131,6 +133,56 @@ def track_targets(video, C, f, static, hsv_range, hand_zone):
     return [tg for tg in targets if len(tg.frames) >= 3]
 
 
+SWING_LAG = 3  # frames at 60 fps (1 tick) from the attack tick to the first visibly moved arm frame
+
+
+def arm_extension(video, n):
+    """Per frame: how far the first-person arm reaches up-left from the bottom-right corner (0..1, 0 = not seen).
+
+    The arm is whatever is neither room-pink nor target-orange in the region between crosshair and corner,
+    taken as the largest blob touching the right/bottom side.
+    """
+    cap = cv2.VideoCapture(str(video))
+    W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    yy, xx = np.mgrid[0:H, 0:W]
+    zone = (xx > 0.4375 * W) & (yy > 0.28 * H) & (yy < 0.89 * H)
+    k = np.ones((5, 5), np.uint8)
+    ext = np.zeros(n)
+    for t in range(n):
+        ok, fr = cap.read()
+        if not ok:
+            break
+        hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+        h, sat, v = (hsv[..., i].astype(np.int16) for i in range(3))
+        pink = ((h >= 140) | (h <= 6)) & (sat > 35) & (v > 30)
+        orange = (h >= 14) & (h <= 35) & (sat > 150)
+        arm = cv2.morphologyEx((~pink & ~orange & zone).astype(np.uint8), cv2.MORPH_OPEN, k)
+        nl, lab, st, _ = cv2.connectedComponentsWithStats(arm)
+        best = 0
+        for i in range(1, nl):
+            x, y, w, hh, a = st[i]
+            if a > 0.0016 * W * H and (x + w > 0.9 * W or y + hh > 0.83 * H) and (not best or a > st[best, 4]):
+                best = i
+        if best:
+            ys, xs = np.nonzero(lab == best)
+            ext[t] = (W + H - np.min(xs + ys)) / (W + H)
+    return ext
+
+
+def swing_onsets(ext):
+    """Frames where a swing (re)starts: the arm jumps out towards the crosshair.
+
+    Minecraft only restarts a running swing once it is at least half done (LivingEntity.swing:
+    swingTime >= duration/2, 3 of 6 ticks), so clicks less than ~150 ms after a swing start are
+    invisible here even though the attack is sent."""
+    out = []
+    for t in range(1, len(ext) - 2):
+        if ext[t] - ext[t - 1] > 0.03 and ext[t:t + 3].max() > 0.42 and ext[t - 1] < ext[t:t + 3].max() - 0.06:
+            if not out or t - out[-1] > 3:
+                out.append(t)
+    return np.array(out, int)
+
+
 def lmb_onsets(video, box, n):
     x0, y0, x1, y1 = box
     cap = cv2.VideoCapture(str(video))
@@ -205,9 +257,9 @@ def main(argv=None):
     p.add_argument("out", type=Path, help="vrot output dir of a finished run")
     p.add_argument("--lmb-box", help="x0,y0,x1,y1 of a keystroke-overlay left-mouse indicator (source pixels)")
     p.add_argument("--target-hsv", default="12,35,120,80", help="h0,h1,s_min,v_min (OpenCV HSV) of targets")
+    p.add_argument("--no-arm", action="store_true", help="don't detect clicks from the first-person arm swing")
     p.add_argument("--latency-ms", type=float, default=0,
-                   help="without --lmb-box: click -> visible hit delay to subtract (e.g. your ping); "
-                        "can't be estimated from video because the crosshair usually stays on target after clicking")
+                   help="click -> visible hit delay; by default measured from seen clicks vs hits")
     p.add_argument("--hit-window-ms", type=float, default=250, help="max click -> hit-registration delay")
     args = p.parse_args(argv)
 
@@ -244,30 +296,48 @@ def main(argv=None):
             hits.append((tg.end, tg))
     hits.sort(key=lambda x: x[0])
 
-    clicks = lmb_onsets(args.video, [int(v) for v in args.lmb_box.split(",")], len(C)) if args.lmb_box else None
     win = int(round(args.hit_window_ms / 1000 * fps))
+    if args.lmb_box:
+        clicks, source = lmb_onsets(args.video, [int(v) for v in args.lmb_box.split(",")], len(C)), "keystroke overlay"
+    elif not args.no_arm:
+        ext = arm_extension(args.video, len(C))
+        np.save(args.out / "work" / "arm_extension.npy", ext)
+        clicks, source = swing_onsets(ext) - SWING_LAG, "arm swing (attack tick)"
+    else:
+        clicks, source = None, "hit registration"
+
+    # click -> visible hit delay: most common gap between a hit and the clicks shortly before it
     lag = int(round(args.latency_ms / 1000 * fps))
+    if clicks is not None and not args.latency_ms:
+        # gaps can be slightly negative: with a low ping the hit can show before the arm visibly moves
+        neg = 6
+        gaps = [t - c + neg for t, _ in hits for c in clicks if -neg < t - c <= win]
+        if gaps:
+            hist = np.bincount(gaps)
+            sm = np.convolve(hist, np.ones(3), "same")  # tick quantization smears it over ~3 frames
+            lag = int(np.argmax(sm)) - neg
     shots = []
     used_clicks = set()
     latencies = []
     for k, (t_hit, tg) in enumerate(hits):
-        t_click = max(0, t_hit - lag)
+        how = "inferred"
+        t_click = min(max(0, t_hit - lag), len(C) - 1)
         if clicks is not None:
-            t_click = t_hit
-            cand = clicks[(clicks <= t_hit) & (clicks >= t_hit - win)]
-            cand = [c for c in cand if c not in used_clicks]
+            cand = [int(c) for c in clicks if abs((t_hit - c) - lag) <= 3 and c not in used_clicks]
             if cand:
-                t_click = int(cand[-1])
+                t_click = min(cand, key=lambda c: abs((t_hit - c) - lag))
                 used_clicks.add(t_click)
                 latencies.append((t_hit - t_click) / fps * 1000)
-        if clicks is not None and t_click == t_hit:
-            continue  # no click explains this disappearance: not a hit (tracking glitch)
+                how = "seen"
+            elif args.lmb_box:
+                continue  # the overlay shows every click: nothing explains this disappearance (tracking glitch)
         prev_click = shots[-1]["click_frame"] if shots else None
         t_start = max(prev_click if prev_click is not None else tg.frames[0], tg.frames[0] - int(0.5 * fps))
         if t_click - t_start < 2:
             continue
         m = shot_metrics(t_start, t_click, tg, xh, fps)
-        shots.append({"shot": len(shots) + 1, "target": tg.id, "start_frame": t_start, "click_frame": t_click,
+        shots.append({"shot": len(shots) + 1, "target": tg.id, "click_timing": how, "start_frame": t_start,
+                      "click_frame": t_click,
                       "hit_frame": t_hit, "time_s": round(t_click / fps, 3),
                       "interval_ms": round((t_click - t_start) / fps * 1000, 1),
                       "target_yaw_deg": round(float(np.degrees(np.arctan2(tg.dir[0], tg.dir[2]))), 3),
@@ -286,15 +356,20 @@ def main(argv=None):
         v = [s[key] for s in shots if s[key] is not None]
         return None if not v else round(float(np.mean(v)), 2)
 
+    span = (shots[0]["start_frame"], shots[-1]["click_frame"]) if shots else (0, -1)
+    in_run = [] if clicks is None else [int(c) for c in clicks if span[0] <= c <= span[1]]
     stats = {
-        "click_source": "keystroke overlay" if clicks is not None else (
-            f"hit registration minus --latency-ms {args.latency_ms:g}" if lag else "hit registration (lags the click by ping)"),
+        "click_source": source,
+        "hits_with_seen_click": sum(s["click_timing"] == "seen" for s in shots),
         "hits": len(shots),
         "targets_tracked": len(targets),
-        "clicks": None if clicks is None else int(len(clicks)),
-        "missed_clicks": None if clicks is None else int(len(clicks) - len(used_clicks)),
+        "clicks": None if clicks is None else int(len(in_run)),
+        "missed_clicks": None if clicks is None else int(len([c for c in in_run if c not in used_clicks])),
         "click_to_hit_latency_ms_median": (round(float(np.median(latencies)), 1) if latencies
                                            else round(lag / fps * 1000, 1)),
+        "missed_clicks_note": None if clicks is None else (
+            "every click is visible" if args.lmb_box else
+            "lower bound: clicks <150 ms after a swing start don't restart the arm and are invisible"),
         "median": {k: med(k) for k in ("interval_ms", "flick_distance_deg", "time_to_target_ms", "settle_ms",
                                        "dwell_before_click_ms", "time_on_target_ms", "overshoot_past_center_deg",
                                        "overshoot_past_edge_deg", "click_error_deg", "click_error_rel",
@@ -303,9 +378,9 @@ def main(argv=None):
         "share_on_target_at_click": round(float(np.mean([s["on_target_at_click"] for s in shots])), 3),
         "share_overshot_edge": round(float(np.mean([s["overshoot_past_edge_deg"] > 0 for s in shots])), 3),
     }
-    if clicks is not None and len(shots) > 1:
+    if clicks is not None and len(shots) > 1 and args.lmb_box:
         dur = (shots[-1]["click_frame"] - shots[0]["start_frame"]) / fps
-        stats["accuracy"] = round(len(used_clicks) / max(1, len([c for c in clicks if shots[0]["start_frame"] <= c <= shots[-1]["click_frame"]])), 3)
+        stats["accuracy"] = round(len([c for c in in_run if c in used_clicks]) / max(1, len(in_run)), 3)
         stats["hits_per_second"] = round(len(shots) / dur, 2)
     (args.out / "stats.json").write_text(json.dumps(stats, indent=2))
     from .plot import plot_stats
