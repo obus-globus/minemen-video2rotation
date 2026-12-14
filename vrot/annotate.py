@@ -97,6 +97,31 @@ def draw_overshoot(img, C_now, xh, start, now, tdir, r_deg, f, cx, cy, fade=1.0)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
 
 
+def label(img, text_lines, anchor, col, fade=1.0):
+    """Outlined multi-line text to the right of anchor (pixel position of a target)."""
+    if anchor is None:
+        return
+    x, y = int(anchor[0]) + 6, int(anchor[1]) - 8
+    c = tuple(int(v * fade) for v in col)
+    for j, txt in enumerate(text_lines):
+        org = (x, y + 20 * j)
+        cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.55, c, 2, cv2.LINE_AA)
+
+
+def target_text(n, start, now, click, reach_ms, fps):
+    """'#n' plus time to reach the target and time to the click; live until they happen."""
+    el = (now - start) / fps * 1000
+    lines = [f"#{n}"]
+    if reach_ms is not None and el >= reach_ms:
+        lines.append(f"reach {reach_ms:.0f} ms")
+    else:
+        lines.append(f"{el:.0f} ms")
+    if now >= click:
+        lines.append(f"click {(click - start) / fps * 1000:.0f} ms")
+    return lines
+
+
 def kinematics(t, yaw, pitch, fps):
     win = max(5, int(round(fps * 0.1)) | 1)  # ~100 ms Savitzky-Golay window
     dt = 1 / fps
@@ -145,6 +170,8 @@ def main(argv=None):
     p.add_argument("--window", type=float, default=3.0, help="seconds of history in the graphs")
     p.add_argument("--overshoot", action="store_true",
                    help="draw how far the crosshair went past the target centre (red; brighter once past the edge)")
+    p.add_argument("--target-labels", action="store_true",
+                   help="label targets with their number and the time to reach / click them")
     p.add_argument("--name", default="annotated.mp4")
     args = p.parse_args(argv)
 
@@ -166,6 +193,7 @@ def main(argv=None):
     s_click = np.array([int(s["click_frame"]) for s in shots])
     s_dir = [world_dir(float(s["target_yaw_deg"]), float(s["target_pitch_deg"])) for s in shots]
     s_rad = [np.radians(float(s["target_radius_deg"])) for s in shots]
+    s_reach = [None if s["time_to_target_ms"] in ("", "None") else float(s["time_to_target_ms"]) for s in shots]
 
     cap = cv2.VideoCapture(str(args.video))
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -201,6 +229,16 @@ def main(argv=None):
                     cv2.circle(img, tuple(int(v) for v in cur_t), rpx, GREEN, 2, cv2.LINE_AA)
                 if args.overshoot:
                     draw_overshoot(img, C[i], xh, s_start[k], i, s_dir[k], np.degrees(s_rad[k]), f, cx, cy)
+                if args.target_labels and cur_t is not None:
+                    edge = cur_t + np.array([f * np.tan(s_rad[k]), 0])
+                    label(img, target_text(k + 1, s_start[k], i, s_click[k], s_reach[k], fps), edge, YELLOW)
+            # previous target: final numbers, fading out after its click
+            if args.target_labels and 0 < k <= len(shots) and i - s_click[k - 1] <= 2 * hold:
+                pt = project(C[i], s_dir[k - 1], f, cx, cy)
+                if pt is not None:
+                    edge = pt + np.array([f * np.tan(s_rad[k - 1]), 0])
+                    label(img, target_text(k, s_start[k - 1], s_click[k - 1], s_click[k - 1], s_reach[k - 1], fps),
+                          edge, WHITE, fade=1 - (i - s_click[k - 1]) / (2 * hold + 1))
             # keep the previous shot's overshoot on screen briefly after its click
             if args.overshoot and 0 < k <= len(shots) and i - s_click[k - 1] <= hold:
                 draw_overshoot(img, C[i], xh, s_start[k - 1], s_click[k - 1], s_dir[k - 1],
