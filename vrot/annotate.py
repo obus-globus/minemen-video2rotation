@@ -21,8 +21,10 @@ import numpy as np
 from scipy.signal import savgol_filter
 
 from .solve import cam2world
+from .stats import local_xy
 
 GREY, YELLOW, CYAN, WHITE, GREEN = (170, 170, 170), (60, 210, 255), (255, 220, 80), (255, 255, 255), (90, 230, 90)
+RED, SOFTRED = (40, 40, 255), (90, 120, 255)
 BLUE, ORANGE = (214, 120, 42), (52, 104, 235)  # plot colours (BGR) matching the static graphs
 
 
@@ -48,6 +50,51 @@ def clip_line(img, a, b, color, thick, arrow=False):
         cv2.arrowedLine(img, p, q, color, thick, cv2.LINE_AA, tipLength=min(0.3, 14 / np.hypot(*(np.subtract(q, p)))))
     else:
         cv2.line(img, p, q, color, thick, cv2.LINE_AA)
+
+
+def offset_dir(d, x_deg, y_deg):
+    """World direction at a (right, down) offset in degrees from direction d (inverse of stats.local_xy)."""
+    yaw = np.degrees(np.arctan2(d[0], d[2]))
+    pit = np.degrees(np.arcsin(np.clip(d[1], -1, 1)))
+    return world_dir(yaw + x_deg / np.cos(np.radians(pit)), pit + y_deg)
+
+
+def overshoot_so_far(xh, start, now, tdir, r_deg):
+    """Same definition as vrot-stats: after first reaching the target, how far past its centre the
+    crosshair went along the flick direction. Returns (depth_deg, axis_u, point_xy) or None."""
+    xy = local_xy(xh[start:now + 1], tdir)
+    d0 = np.hypot(*xy[0])
+    on = np.hypot(xy[:, 0], xy[:, 1]) <= r_deg
+    if d0 < 1e-6 or not on.any():
+        return None
+    u = xy[0] / d0  # from target towards where the flick started
+    reached = int(np.argmax(on))
+    proj = xy[reached:] @ u
+    m = int(np.argmin(proj))
+    if proj[m] >= 0:
+        return None
+    return -proj[m], u, xy[reached + m]
+
+
+def draw_overshoot(img, C_now, xh, start, now, tdir, r_deg, f, cx, cy, fade=1.0):
+    res = overshoot_so_far(xh, start, now, tdir, r_deg)
+    centre = project(C_now, tdir, f, cx, cy)
+    if centre is None:
+        return
+    if res is None:
+        return
+    depth, u, pt = res
+    col = tuple(int(c * fade) for c in (RED if depth > r_deg else SOFTRED))
+    axis_end = project(C_now, offset_dir(tdir, *(-u * max(depth, r_deg) * 1.15)), f, cx, cy)
+    clip_line(img, centre, axis_end, tuple(int(c * fade * 0.6) for c in WHITE), 1)
+    clip_line(img, centre, project(C_now, offset_dir(tdir, *(-u * depth)), f, cx, cy), col, 4)
+    p = project(C_now, offset_dir(tdir, *pt), f, cx, cy)
+    if p is not None:
+        cv2.drawMarker(img, tuple(int(v) for v in p), col, cv2.MARKER_TILTED_CROSS, 14, 2, cv2.LINE_AA)
+        txt = f"overshoot {depth:.1f} deg" + (" (past edge)" if depth > r_deg else "")
+        org = (int(p[0]) + 10, int(p[1]) + 22)
+        cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
 
 
 def kinematics(t, yaw, pitch, fps):
@@ -96,6 +143,8 @@ def main(argv=None):
     p.add_argument("--no-vectors", action="store_true")
     p.add_argument("--no-graphs", action="store_true")
     p.add_argument("--window", type=float, default=3.0, help="seconds of history in the graphs")
+    p.add_argument("--overshoot", action="store_true",
+                   help="draw how far the crosshair went past the target centre (red; brighter once past the edge)")
     p.add_argument("--name", default="annotated.mp4")
     args = p.parse_args(argv)
 
@@ -126,6 +175,12 @@ def main(argv=None):
     tmp = args.out / "annotated_tmp.mp4"
     vw = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H + ph))
     trail = int(0.3 * fps)
+    hold = int(0.3 * fps)
+    legend = []
+    if shots:
+        legend = [("previous flick", GREY), ("current flick", YELLOW), ("target", GREEN), ("next flick", CYAN),
+                  ("velocity x0.1s + 0.3s trail", WHITE)] + ([("overshoot", SOFTRED)] if args.overshoot else [])
+    xh = C[:, :, 2]
     for i in range(n):
         ok, img = cap.read()
         if not ok:
@@ -144,6 +199,12 @@ def main(argv=None):
                 if cur_t is not None:
                     rpx = int(f * np.tan(s_rad[k]))
                     cv2.circle(img, tuple(int(v) for v in cur_t), rpx, GREEN, 2, cv2.LINE_AA)
+                if args.overshoot:
+                    draw_overshoot(img, C[i], xh, s_start[k], i, s_dir[k], np.degrees(s_rad[k]), f, cx, cy)
+            # keep the previous shot's overshoot on screen briefly after its click
+            if args.overshoot and 0 < k <= len(shots) and i - s_click[k - 1] <= hold:
+                draw_overshoot(img, C[i], xh, s_start[k - 1], s_click[k - 1], s_dir[k - 1],
+                               np.degrees(s_rad[k - 1]), f, cx, cy, fade=1 - (i - s_click[k - 1]) / (hold + 1))
             # trail of the crosshair, in current view
             pts = [project(C[i], C[j][:, 2], f, cx, cy) for j in range(max(0, i - trail), i + 1)]
             for a, b, j in zip(pts[:-1], pts[1:], range(len(pts))):
@@ -160,8 +221,7 @@ def main(argv=None):
             draw_graph(panel, 10, 10, gw, ph - 40, t, speed, t[i], args.window, BLUE, "speed", "deg/s", False)
             draw_graph(panel, 20 + gw, 10, gw, ph - 40, t, acc, t[i], args.window, ORANGE, "accel", "deg/s^2", True)
             x = 10
-            for txt, col in (("previous flick", GREY), ("current flick", YELLOW), ("target", GREEN),
-                             ("next flick", CYAN), ("velocity x0.1s + 0.3s trail", WHITE)) if shots else ():
+            for txt, col in legend:
                 cv2.line(panel, (x, ph - 14), (x + 22, ph - 14), col, 3, cv2.LINE_AA)
                 cv2.putText(panel, txt, (x + 28, ph - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1, cv2.LINE_AA)
                 x += 40 + 10 * len(txt)
