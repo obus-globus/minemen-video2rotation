@@ -1,0 +1,21 @@
+[project]
+name = "video-rotations"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "scipy>=1.18.1",
+]
+
+[project.scripts]
+vrot = "vrot.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+module-name = "vrot"

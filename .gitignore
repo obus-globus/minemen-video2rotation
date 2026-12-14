@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*_rotations/
+*.mp4
+*.npy
+*.npz
+runs/
