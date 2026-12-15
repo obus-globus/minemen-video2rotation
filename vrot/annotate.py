@@ -263,7 +263,13 @@ def main(argv=None):
         dx = np.r_[0, np.round(np.diff(yaw) / step)].astype(int)
         dy = np.r_[0, np.round(np.diff(pitch) / step)].astype(int)
     else:
-        setup += "   sensitivity: mouse step not found"
+        lim = summ.get("mouse_step_limit")
+        if lim is None and "yaw_sd_deg" in rows.dtype.names:  # a run from before the limit was stored
+            from . import lattice
+
+            lim = lattice.detection_limit(yaw, pitch, rows["yaw_sd_deg"], rows["pitch_sd_deg"])
+        setup += ("   sensitivity: mouse step not found" if lim is None else
+                  f"   sensitivity below {lim['sensitivity_below_percent']:.0f} % (mouse step < {lim['step_below_deg']:.3f} deg)")
     if args.grid:
         from .overlay import draw_grid, grid_lines
 

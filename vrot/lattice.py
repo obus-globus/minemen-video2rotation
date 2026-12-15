@@ -74,3 +74,30 @@ def describe(yaw_deg, pitch_deg):
 def sensitivity_percent(step_deg: float) -> float:
     """Minecraft sensitivity (as shown on the slider, 0-200 %) for a mouse step in degrees."""
     return float(((step_deg / 1.2) ** (1 / 3) - 0.2) / 0.6 * 200)
+
+
+def detection_limit(yaw_deg, pitch_deg, yaw_sd, pitch_sd, k=2.0):
+    """When no step was found: the step from which on one would have been found, as a dict, or None.
+
+    With noise sd on a frame-to-frame change, a lattice of step q shows up with strength
+    exp(-2 pi^2 sd^2 / q^2). The per-frame noise estimates are optimistic for frames in motion: on
+    footage with a known step they predicted a stronger lattice than was seen, by a factor of 1.2 to
+    2.5 in sd. k = 2 keeps the limit on the cautious side. So: a step above the limit would very likely
+    have been found; the true step (and the sensitivity) is probably below it."""
+    v, n = [], 0
+    for a, sd in ((np.asarray(yaw_deg), np.asarray(yaw_sd)), (np.asarray(pitch_deg), np.asarray(pitch_sd))):
+        d = np.diff(a)
+        m = (np.abs(d) > 0.02) & (np.abs(d) < 3.0)
+        v.append((sd[1:] ** 2 + sd[:-1] ** 2)[m])
+    v = np.concatenate(v)
+    v = v[np.isfinite(v)]
+    if len(v) < 200:
+        return None
+    need = max(8 / np.sqrt(len(v)), 0.25)  # what find_step asks for
+    q = np.exp(np.arange(np.log(0.005), np.log(1.0), 0.01))
+    seen = np.array([np.exp(-2 * np.pi**2 * k * k * v / x**2).mean() for x in q])
+    if not (seen >= need).any():
+        return None
+    lim = float(q[np.argmax(seen >= need)])
+    return {"step_below_deg": round(lim, 4), "sensitivity_below_percent": round(max(0.0, sensitivity_percent(lim)), 0),
+            "note": "no mouse step was found; one this large or larger would very likely have been"}

@@ -106,7 +106,7 @@ def write_csv(out, i0, t, yaw_d, pitch_d, sd=None, fit_cost=None):
                         + ([] if sd is None else [f"{sd[i, 0]:.4f}", f"{sd[i, 1]:.4f}", f"{fit_cost[i]:.2f}"]))
 
 
-def refined_summary(refined, yaw_d, pitch_d):
+def refined_summary(refined, yaw_d, pitch_d, sd=None):
     """The summary.json entries that describe a refined solution."""
     from . import lattice, refine
 
@@ -133,6 +133,11 @@ def refined_summary(refined, yaw_d, pitch_d):
         "leftover_tilt_deg": [round(float(np.degrees(tilt[0])), 3), round(float(np.degrees(tilt[2])), 3)],
     }
     out["mouse_step"] = ms = lattice.describe(yaw_d, pitch_d)
+    if ms is None and sd is not None:
+        out["mouse_step_limit"] = lim = lattice.detection_limit(yaw_d, pitch_d, sd[:, 0], sd[:, 1])
+        if lim is not None:
+            log(f"no mouse step found; it is probably below {lim['step_below_deg']:.3f} deg per count "
+                f"(Minecraft sensitivity below {lim['sensitivity_below_percent']:.0f} %)")
     if ms is not None:
         log(f"mouse step {ms['step_deg']:.4f} +- {ms['step_uncertainty_deg']:.4f} deg per count (lattice strength "
             f"{ms['strength']:.2f}): Minecraft sensitivity {ms['minecraft_sensitivity_percent']:.1f} +- "
@@ -204,7 +209,7 @@ def main_tracked(args, out, work, keep_dir, ref):
         "fit_cost_vs_reused_run": round(refined["fit_vs_reference"], 2),
         "yaw_reference": "same as the reused run", "pitch_reference": "same as the reused run", "refined": True,
     }
-    summary.update(refined_summary(refined, yaw_d, pitch_d))
+    summary.update(refined_summary(refined, yaw_d, pitch_d, refine.frame_sd(refined)))
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     save_refined(out, work, refined)
     log("wrote", out / "rotations.csv")
@@ -267,7 +272,7 @@ def main_mosaic(args, out, work, keep_dir, ref):
         "refined": True, "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
         "reused_from": None if ref is None else ref["dir"], "reused": None if ref is None else "settings",
     }
-    summary.update(refined_summary(refined, yaw_d, pitch_d))
+    summary.update(refined_summary(refined, yaw_d, pitch_d, refine.frame_sd(refined)))
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     save_refined(out, work, refined)
     log("wrote", out / "rotations.csv")
@@ -479,7 +484,7 @@ def main(argv=None):
                         "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
                         "reused_from": None if ref is None else ref["dir"],
                         "reused": None if ref is None else "settings"})
-        summary.update(refined_summary(refined, yaw_d, pitch_d))
+        summary.update(refined_summary(refined, yaw_d, pitch_d, refine.frame_sd(refined)))
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     np.savez(work / "solution.npz", t=t, yaw=yaw_d, pitch=pitch_d, cost=cost, ov=ov, rv=rv, resid=resid,
              fixes=np.zeros((0, 4)) if fixes is None else fixes,
