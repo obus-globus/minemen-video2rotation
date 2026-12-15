@@ -761,7 +761,10 @@ class Solver:
         for res in self.pool.imap_unordered(_track_task, jobs):
             for t, y, p, c, k, cv_ in res:
                 self.yaw[t], self.pitch[t], self.cost[t], self.cov[t] = y, p, c, cv_
-        self.yaw = np.unwrap(self.yaw)
+        # keep every frame inside the panorama's own range: unwrapping would turn one frame that was
+        # fitted across the seam behind the camera into a 360 degree offset for all frames after it
+        mid = pn.yaw0 + pn.w / pn.res / 2
+        self.yaw = mid + np.angle(np.exp(1j * (self.yaw - mid)))
         self.log(f"  tracked {self.n} frames against the reference panorama, cost median {np.nanmedian(self.cost):.3f}")
 
     def align_only(self, levels=(1, 0), split=0):
