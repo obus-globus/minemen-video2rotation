@@ -149,8 +149,8 @@ sensitivity. There are no hit statistics for modes where the target is another p
 
 ## Examples
 
-`examples/` has two real clips of an aim trainer (Minecraft 1.8, "Static Clicking", 720p60, 33 s
-and 36 s) and the fully annotated output for the first one,
+`examples/` has three real clips of an aim trainer from three players (Minecraft 1.8, "Static
+Clicking", 720p60, 32 to 36 s) and the fully annotated output for the first one,
 [`examples/static-clicking-1-annotated.mp4`](examples/static-clicking-1-annotated.mp4).
 
 Clip 1 has a keystroke overlay, so every click is known exactly:
@@ -175,6 +175,19 @@ uv run vrot-annotate examples/static-clicking-2.mp4 out2 --all
 
 This fits a FOV of 86.4° and finds 190 hits.
 
+Clip 3 is one run out of a [YouTube recording](https://www.youtube.com/watch?v=33bw6PToi2g) of a
+long session, cut out with `tools/split_runs.py --reencode`. Its view is very wide, which the
+default first pass does not get through, so it takes the other one:
+
+```
+uv run vrot examples/static-clicking-3.mp4 -o out3 --legacy-camera --first-pass mosaic --fov-guess 110
+uv run vrot-stats examples/static-clicking-3.mp4 out3
+uv run vrot-annotate examples/static-clicking-3.mp4 out3 --all
+```
+
+This fits a FOV of 109.5°, puts the targets 7.9 blocks away and finds 166 hits. It also finds the
+mouse step, 0.0317° per count, which is a Minecraft sensitivity of 32.6 ± 0.1 %.
+
 What comes out for clip 1:
 
 | | |
@@ -187,9 +200,10 @@ The panorama of the room that every frame is measured against (`panorama.png`, b
 
 ## Footage it has been run on
 
-Six seconds of the fully annotated output (`vrot-annotate --all`) for each recording processed so
-far, all in the trainer's "Static Clicking". The second line of text is the fitted FOV and the mouse
-sensitivity, or the value the sensitivity must be below when no mouse step can be found.
+Six seconds of the fully annotated output (`vrot-annotate --all`) for each of the three players
+whose footage has been processed so far, all in the trainer's "Static Clicking". The second line of
+text is the fitted FOV and the mouse sensitivity, or the value the sensitivity must be below when no
+mouse step can be found.
 
 Clip 1 (`examples/static-clicking-1.mp4`): FOV 87.6°, 159 hits, sensitivity below 58 %.
 
@@ -200,10 +214,10 @@ overlay and motion blur.
 
 ![Annotated output for clip 2](docs/images/annotated-clip2.gif)
 
-One run out of a [YouTube recording](https://www.youtube.com/watch?v=33bw6PToi2g) of a long session,
-cut out with `tools/split_runs.py`: FOV 109.4°, 166 hits, sensitivity 32.6 ± 0.1 %.
+Clip 3 (`examples/static-clicking-3.mp4`), a run out of a
+[YouTube recording](https://www.youtube.com/watch?v=33bw6PToi2g): 166 hits, sensitivity 32.6 ± 0.1 %.
 
-![Annotated output for a run from a YouTube recording](docs/images/annotated-youtube.gif)
+![Annotated output for clip 3](docs/images/annotated-youtube.gif)
 
 ## How it works
 
