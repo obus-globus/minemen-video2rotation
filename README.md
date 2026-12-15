@@ -23,8 +23,8 @@ the angle, the absolute direction to about 0.2°. Details and how to repeat the 
   720p at 60 fps and around 1 Mbit/s is enough.
 
 ```
-git clone https://github.com/obus-globus/video-rotations
-cd video-rotations
+git clone https://github.com/obus-globus/minemen-video2rotation
+cd minemen-video2rotation
 uv sync
 ```
 
