@@ -33,8 +33,11 @@ def find_step(yaw_deg, pitch_deg, lo=0.01, hi=0.6, min_move=0.02, max_move=3.0):
     noise = 1 / np.sqrt(len(d))
     if s.max() < max(8 * noise, 0.25):
         return None
-    # the true step also lights up its fractions (q/2, q/3, ...): take the largest step that is nearly as strong
-    best = q[s >= 0.85 * s.max()].max()
+    # the true step also lights up its fractions (q/2, q/3, ...): take the largest step that is nearly
+    # as strong, and there the top of its peak (not the edge of the region above the threshold)
+    ok = np.flatnonzero(s >= 0.85 * s.max())
+    group = ok[ok >= ok[np.flatnonzero(np.diff(ok) > 1)[-1] + 1]] if (np.diff(ok) > 1).any() else ok
+    best = q[group[s[group].argmax()]]
     fine = best * (1 + np.arange(-3e-3, 3e-3, 2e-6))
     sf = strength(d, fine)
     return float(fine[sf.argmax()]), float(sf.max()), float(noise)

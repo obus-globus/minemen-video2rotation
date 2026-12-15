@@ -64,10 +64,21 @@ angular error at holds, max       0.15 deg          0.34 deg        34 deg
 after removing scale and offset   0.010 / 0.008 deg 0.009 / 0.009   4.2 / 0.38 deg  (yaw / pitch, sd)
 ```
 
-What is left with `--legacy-camera` is mostly a constant offset (yaw +0.10, pitch +0.05 deg): yaw 0 is
-tied to the room's walls through edge detection, which is good to about 0.1-0.2 deg. Differences
-between angles, which is what aim statistics use, are good to about 0.01 deg plus 0.1-0.2 % of the
-angle.
+Clip 2: same room, no Speed effect, so the true FOV is 73 (60 holds). With `--legacy-camera`:
+FOV 73.24, scale 0.9993 / 0.9994, after removing scale and offset 0.010 / 0.006 deg, angular error at
+holds median 0.25 deg (constant offsets: yaw +0.16, pitch -0.20 deg). Its cubes never vanish, so they
+come out as many partial "targets" and the scene distance is read as 10.6 instead of 7 blocks; the
+scale is still right because the walls are 8.5 to 12 blocks away.
+
+What is left with `--legacy-camera` is mostly a constant offset (up to 0.2 deg in yaw and in pitch):
+yaw 0 and the horizon are tied to the room's walls through edge detection, which is only that good.
+Differences between angles, which is what aim statistics use, are good to about 0.01 deg plus
+0.1-0.25 % of the angle.
+
+The mouse step found from the footage alone (`summary.json` `mouse_step`) was 0.1499 deg in both
+clips (true 0.15) and 0.04321 deg on the rendered clip (true 0.0432).
+
+Both recordings and the rendered clip are kept in `runs/ground-truth/` (gitignored) with their logs.
 
 ## What the numbers mean for a run without ground truth
 
