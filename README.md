@@ -6,7 +6,7 @@ It was built for Minecraft aim-trainer and PvP clips where the player stands sti
 On top of the angles it finds the targets, hits and clicks, computes aim statistics per shot, and can
 draw all of it back onto the video.
 
-![Six seconds of annotated output: flick vectors, target outlines, world grid, speed and acceleration graphs](docs/images/annotated.gif)
+![Six seconds of annotated output: flick vectors, target outlines, world grid, FOV and sensitivity, speed and acceleration graphs](docs/images/annotated.gif)
 
 The full annotated clip is [`examples/static-clicking-1-annotated.mp4`](examples/static-clicking-1-annotated.mp4).
 
@@ -184,6 +184,26 @@ What comes out for clip 1:
 The panorama of the room that every frame is measured against (`panorama.png`, brightened here):
 
 ![Panorama of the static scene](docs/images/panorama.jpg)
+
+## Footage it has been run on
+
+Six seconds of the fully annotated output (`vrot-annotate --all`) for each recording processed so
+far, all in the trainer's "Static Clicking". The second line of text is the fitted FOV and the mouse
+sensitivity, or the value the sensitivity must be below when no mouse step can be found.
+
+Clip 1 (`examples/static-clicking-1.mp4`): FOV 87.6°, 159 hits, sensitivity below 58 %.
+
+![Annotated output for clip 1](docs/images/annotated.gif)
+
+Clip 2 (`examples/static-clicking-2.mp4`): FOV 86.4°, 190 hits, sensitivity below 84 %. No keystroke
+overlay and motion blur.
+
+![Annotated output for clip 2](docs/images/annotated-clip2.gif)
+
+One run out of a [YouTube recording](https://www.youtube.com/watch?v=33bw6PToi2g) of a long session,
+cut out with `tools/split_runs.py`: FOV 109.4°, 166 hits, sensitivity 32.6 ± 0.1 %.
+
+![Annotated output for a run from a YouTube recording](docs/images/annotated-youtube.gif)
 
 ## How it works
 
