@@ -43,6 +43,34 @@ def find_step(yaw_deg, pitch_deg, lo=0.01, hi=0.6, min_move=0.02, max_move=3.0):
     return float(fine[sf.argmax()]), float(sf.max()), float(noise)
 
 
+SCALE_UNCERTAINTY = 0.0025  # how well the angular scale of a solution is known (docs/accuracy.md)
+
+
+def describe(yaw_deg, pitch_deg):
+    """Mouse step and Minecraft sensitivity with their uncertainties, as a dict for summary.json, or None.
+
+    The step's own (statistical) error comes from how far the frame-to-frame changes are off whole
+    multiples of it. On top of that every angle of a solution can be off by a common scale factor,
+    which moves the step by the same factor; that part usually dominates."""
+    found = find_step(yaw_deg, pitch_deg)
+    if found is None:
+        return None
+    q, st, chance = found
+    d = np.concatenate([np.diff(yaw_deg), np.diff(pitch_deg)])
+    d = d[(np.abs(d) > 0.02) & (np.abs(d) < 3.0)]
+    k = np.round(d / q)
+    res = d - k * q
+    res = res[np.abs(res) < 3 * 1.4826 * np.median(np.abs(res)) + 1e-9]  # changes that sit on the lattice
+    se_stat = float(res.std() / np.sqrt(np.sum(k**2))) if np.sum(k**2) > 0 else 0.0
+    se = float(np.hypot(se_stat, SCALE_UNCERTAINTY * q))
+    slope = 200 / 0.6 / 3 / 1.2 * (q / 1.2) ** (-2 / 3)  # d sensitivity% / d step
+    return {"step_deg": round(q, 5), "step_uncertainty_deg": round(se, 6), "strength": round(st, 3),
+            "chance_level": round(chance, 3), "minecraft_sensitivity_percent": round(sensitivity_percent(q), 1),
+            "sensitivity_uncertainty_percent": round(slope * se, 2),
+            "note": "angle per mouse count, found as a lattice in the frame-to-frame changes; the uncertainty "
+                    "includes 0.25 % for the angular scale of the solution"}
+
+
 def sensitivity_percent(step_deg: float) -> float:
     """Minecraft sensitivity (as shown on the slider, 0-200 %) for a mouse step in degrees."""
     return float(((step_deg / 1.2) ** (1 / 3) - 0.2) / 0.6 * 200)

@@ -7,6 +7,8 @@ Needs a finished vrot run; vectors also need shots.csv from vrot-stats.
 - velocity (white arrow at the crosshair, 0.1 s of motion) and a fading 0.3 s trail
 - target outline (green): the real silhouette when the run has targets.pkl, else a circle
 Graphs below the frame: angular speed and acceleration (deg/s, deg/s^2) over a sliding window.
+Text at the top: time, yaw, pitch and speed; below it the fitted FOV, the Minecraft sensitivity if the
+run found the mouse step, and how many mouse counts the camera moved in this frame.
 Optional: --overshoot, --target-labels, --grid (a world-fixed yaw/pitch grid), or --all for all three.
 
 usage: vrot-annotate VIDEO OUTDIR [--all] [--overshoot] [--target-labels] [--grid [DEG]]
@@ -247,6 +249,21 @@ def main(argv=None):
         legend = [("previous flick", GREY), ("current flick", YELLOW), ("target", GREEN), ("next flick", CYAN),
                   ("velocity x0.1s + 0.3s trail", WHITE)] + ([("overshoot", SOFTRED)] if args.overshoot else [])
     xh = C[:, :, 2]
+    # second text line: what the run found out about the setup, and the mouse counts moved in this frame
+    ms = summ.get("mouse_step")
+    if ms and "sensitivity_uncertainty_percent" not in ms:  # a run from before the uncertainty was stored
+        from . import lattice
+
+        ms = lattice.describe(yaw, pitch) or ms
+    step = ms["step_deg"] if ms else None
+    setup = f"FOV {summ['vfov_deg']:.1f}"
+    if step:
+        pm = f" +/- {ms['sensitivity_uncertainty_percent']:.1f}" if "sensitivity_uncertainty_percent" in ms else ""
+        setup += f"   sensitivity {ms['minecraft_sensitivity_percent']:.1f}{pm} % ({step:.4f} deg/count)"
+        dx = np.r_[0, np.round(np.diff(yaw) / step)].astype(int)
+        dy = np.r_[0, np.round(np.diff(pitch) / step)].astype(int)
+    else:
+        setup += "   sensitivity: mouse step not found"
     if args.grid:
         from .overlay import draw_grid, grid_lines
 
@@ -308,8 +325,13 @@ def main(argv=None):
                 cv2.putText(panel, txt, (x + 28, ph - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1, cv2.LINE_AA)
                 x += 40 + 10 * len(txt)
             img = np.vstack([img, panel])
-        cv2.putText(img, f"t {t[i]:6.2f}s  yaw {yaw[i]:+6.1f}  pitch {pitch[i]:+6.1f}  speed {speed[i]:4.0f} deg/s",
-                    (W // 2 - 300, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.6, WHITE, 1, cv2.LINE_AA)
+        for txt, y in ((f"t {t[i]:6.2f}s  yaw {yaw[i]:+6.1f}  pitch {pitch[i]:+6.1f}  speed {speed[i]:4.0f} deg/s", 28),
+                       (setup + (f"   mouse {dx[i]:+d} / {dy[i]:+d} counts" if step else ""), 54)):
+            (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 1)
+            x0 = W // 2 - tw // 2
+            band = img[y - th - 5:y + 7, x0 - 8:x0 + tw + 8]
+            band[:] = (band * 0.45).astype(np.uint8)  # dark backing so the text reads on any scene
+            cv2.putText(img, txt, (x0, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, WHITE, 1, cv2.LINE_AA)
         vw.write(img)
     vw.release()
     out = args.out / args.name

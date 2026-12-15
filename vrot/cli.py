@@ -132,14 +132,11 @@ def refined_summary(refined, yaw_d, pitch_d):
         "yaw_noise_deg_p95": round(float(p95[0]), 4), "pitch_noise_deg_p95": round(float(p95[1]), 4),
         "leftover_tilt_deg": [round(float(np.degrees(tilt[0])), 3), round(float(np.degrees(tilt[2])), 3)],
     }
-    step = lattice.find_step(yaw_d, pitch_d)
-    out["mouse_step"] = None if step is None else {
-        "step_deg": round(step[0], 5), "strength": round(step[1], 3), "chance_level": round(step[2], 3),
-        "minecraft_sensitivity_percent": round(lattice.sensitivity_percent(step[0]), 1),
-        "note": "angle per mouse count, found as a lattice in the frame-to-frame changes"}
-    if step is not None:
-        log(f"mouse step {step[0]:.4f} deg per count (lattice strength {step[1]:.2f}): Minecraft sensitivity "
-            f"{lattice.sensitivity_percent(step[0]):.0f} %")
+    out["mouse_step"] = ms = lattice.describe(yaw_d, pitch_d)
+    if ms is not None:
+        log(f"mouse step {ms['step_deg']:.4f} +- {ms['step_uncertainty_deg']:.4f} deg per count (lattice strength "
+            f"{ms['strength']:.2f}): Minecraft sensitivity {ms['minecraft_sensitivity_percent']:.1f} +- "
+            f"{ms['sensitivity_uncertainty_percent']:.1f} %")
     return out
 
 
