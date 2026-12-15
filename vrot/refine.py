@@ -141,6 +141,9 @@ def align_frame(pyr, yaw, pitch, cam: Cam, model: Model, levels=(2, 1, 0), max_i
             A = np.array([[np.sum(w * Jy * Jy), np.sum(w * Jy * Jp)], [0, np.sum(w * Jp * Jp)]], float)
             A[1, 0] = A[0, 1]
             b = np.array([np.sum(w * Jy * r), np.sum(w * Jp * r)], float)
+            if not np.isfinite(A).all() or np.trace(A) <= 0 or good.sum() < 200:
+                info["fail"] = True
+                return yaw, pitch, info
             A += np.eye(2) * 1e-9 * np.trace(A)
             dl = np.linalg.solve(A, b)
             step = np.hypot(*dl) * cl.fx
@@ -515,6 +518,8 @@ class Solver:
         """Panorama grid for a trajectory; the grid of the main trajectory is kept while it still fits,
         so that successive backgrounds line up pixel for pixel."""
         main = yaw is None and f is None
+        if main and getattr(self, "fixed_pano", False):
+            return self._pano
         f = f or self.f
         yaw, pitch = self.yaw if yaw is None else yaw, self.pitch if pitch is None else pitch
         cam = Cam(self.w, self.h, f, f)
@@ -690,7 +695,7 @@ class Solver:
                  f"cost {np.nanmedian(cost):.3f}")
         self.yaw, self.pitch, self.cost, self.cov, self.half = y, p, cost, cov, half
 
-    def repair(self, layered=False, factor=3.0):
+    def repair(self, factor=3.0):
         """Refit frames that fit the model badly, starting from their neighbours' solutions.
 
         A frame that starts too far off (a fast flick in the first pass) can settle on the wrong edge and
@@ -710,17 +715,63 @@ class Solver:
             if a > 0:
                 chains.append((np.arange(a, b + 1), self.yaw[a - 1], self.pitch[a - 1]))
         lv = self.B_lv
+        # how well the present answers fit this same model (self.cost may come from a round with target
+        # layers, which is not comparable)
+        now = align_all(self.pool, self.yaw, self.pitch, self.f, self.model_path, self.gain_path, (lv,), base=lv,
+                        frames=idx, rho=self.rho)[2]
         res = align_all(self.pool, self.yaw, self.pitch, self.f, self.model_path, self.gain_path,
-                        (lv,) if layered else (lv + 3, lv + 2, lv + 1, lv), base=lv,
-                        layers_path=self.layers_path if layered else None, rho=self.rho, chains=chains)
+                        (lv + 3, lv + 2, lv + 1, lv), base=lv, rho=self.rho, chains=chains)
         fixed = 0
         for out in res:
             for t, y, p, c, k, cv_, ft, _ in out:
-                if c < 0.8 * self.cost[t]:
-                    fixed += self.cost[t] > factor * np.nanmedian(self.cost)
+                if c < 0.8 * now[t]:
+                    fixed += 1
+                    now[t] = c
                     self.yaw[t], self.pitch[t], self.cost[t], self.cov[t] = y, p, c, cv_
         self.log(f"  repair: {len(idx)} poorly fitting frames refitted from their neighbours, {int(fixed)} improved")
         return int(fixed)
+
+    def use_reference(self, ref):
+        """Take focal length, gain, scene distance and the panorama from a solved run (load_reference).
+        The panorama stays as it is from then on: frames are only fitted to it."""
+        self.f = f_of(ref["fov"], self.h)
+        self.rho = None if not ref["pivot_inv_depth"] else np.full(6, ref["pivot_inv_depth"])
+        self.gain_path = str(self.work / "gain_ref.npy")
+        np.save(self.gain_path, ref["gain"])
+        self._pano, self.fixed_pano = ref["pano"], True
+        self.B, self.B_pano, self.B_lv = ref["B"], ref["pano"], 0
+        save_model(self.model_path, ref["pano"], ref["B"])
+
+    def track(self, chunk=60):
+        """Yaw and pitch of every frame against the reference panorama, with no first solution."""
+        pn = self._pano
+        cam = Cam(self.w, self.h, self.f, self.f)
+        hx, hy = np.arctan((cam.w / 2) / cam.fx), np.arctan((cam.h / 2) / cam.fy)
+        y0, y1 = pn.yaw0 + 0.6 * hx, pn.yaw0 + pn.w / pn.res - 0.6 * hx
+        p0, p1 = pn.pit0 + 0.6 * hy, pn.pit0 + pn.h / pn.res - 0.6 * hy
+        step = np.radians(8)
+        grid = [(float(y), float(p)) for y in np.arange(min(y0, y1), max(y0, y1) + 1e-9, step)
+                for p in np.arange(min(p0, p1), max(p0, p1) + 1e-9, step)]
+        levels = tuple(range(max(1, int(round(np.log2(self.w / 80)))), -1, -1))
+        jobs = [(np.arange(s, min(self.n, s + chunk)), self.f, str(self.model_path), self.gain_path, levels, grid,
+                 self.rho) for s in range(0, self.n, chunk)]
+        self.cost = np.full(self.n, np.nan)
+        self.cov = np.full((self.n, 2, 2), np.inf)
+        self.half = np.full((self.n, 2), np.nan)
+        for res in self.pool.imap_unordered(_track_task, jobs):
+            for t, y, p, c, k, cv_ in res:
+                self.yaw[t], self.pitch[t], self.cost[t], self.cov[t] = y, p, c, cv_
+        self.yaw = np.unwrap(self.yaw)
+        self.log(f"  tracked {self.n} frames against the reference panorama, cost median {np.nanmedian(self.cost):.3f}")
+
+    def align_only(self, levels=(1, 0), split=0):
+        """Fit all frames to the model on disk without rebuilding it."""
+        y, p, cost, cnt, cov, _, half = align_all(self.pool, self.yaw, self.pitch, self.f, self.model_path,
+                                                  self.gain_path, levels, base=0, split=split, rho=self.rho)
+        move = np.degrees(np.hypot((y - self.yaw) * np.cos(self.pitch), p - self.pitch))
+        self.log(f"  fitted to the reference: moved median {np.median(move):.4f} p95 {np.percentile(move, 95):.4f} deg, "
+                 f"cost {np.nanmedian(cost):.3f}")
+        self.yaw, self.pitch, self.cost, self.cov, self.half = y, p, cost, cov, half
 
     def repair_all(self, max_passes=4):
         """repair() until nothing improves any more (frames fixed in one pass are the good neighbours
@@ -852,6 +903,61 @@ def _layer_task(args):
     return acc
 
 
+def _fit_cost(img, ok, cam: Cam, model_lv, yaw, pitch, rho):
+    """Mean absolute difference between a frame and the model seen from (yaw, pitch); inf if they
+    hardly overlap."""
+    pano, pimg, pvalid = model_lv[:3]
+    u, v = frame_to_pano_maps(cam, cam2world(np.array(yaw), np.array(pitch)), pano, rho)
+    P = cv2.remap(pimg, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    pv = cv2.remap(pvalid, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    good = ok & (pv > 0.999)
+    if good.sum() < 0.4 * ok.sum() or good.sum() < 100:
+        return np.inf
+    return float(np.mean(np.abs(img[good] - P[good])))
+
+
+def locate(pyr, cam: Cam, model: Model, levels, grid, rho=None):
+    """Find a frame's direction in a panorama without a starting point: try a coarse grid of directions
+    at the lowest resolution, then fit from the best few. Returns yaw, pitch, info."""
+    top = levels[0]
+    img, ok = pyr[top]
+    cl = cam.level(top)
+    costs = [(_fit_cost(img, ok, cl, model.lv[top], y, p, rho), y, p) for y, p in grid]
+    best = None
+    for c, y, p in sorted(costs)[:4]:
+        if not np.isfinite(c):
+            continue
+        yy, pp, info = align_frame(pyr, y, p, cam, model, levels, rho=rho)
+        if best is None or info["cost"] < best[2]["cost"]:
+            best = (yy, pp, info)
+    return best if best is not None else (grid[0][0], grid[0][1], {"cost": np.inf, "n": 0, "cov": np.full((2, 2), np.inf)})
+
+
+def _track_task(args):
+    """Fit a stretch of consecutive frames to a fixed model: the first one is located from scratch, each
+    following one starts from the one before, and a frame that fits badly is located from scratch again."""
+    ts, f, model_path, gain_path, levels, grid, rho = args
+    model = _model(model_path, levels)
+    gain = _gain(gain_path)
+    cam = _cam(f)
+    out = []
+    recent = []
+    for i, t in enumerate(ts):
+        pyr = frame_pyramid(t, levels, gain)
+        if i == 0:
+            y, p, info = locate(pyr, cam, model, levels, grid, rho)
+        else:
+            y, p, info = align_frame(pyr, out[-1][1], out[-1][2], cam, model, levels, rho=rho)
+            if recent and info["cost"] > 2.5 * np.median(recent):
+                y2, p2, info2 = locate(pyr, cam, model, levels, grid, rho)
+                if info2["cost"] < 0.8 * info["cost"]:
+                    y, p, info = y2, p2, info2
+        if np.isfinite(info["cost"]):
+            recent = (recent + [info["cost"]])[-30:]
+        out.append((int(t), y, p, info["cost"], info["n"], info["cov"]))
+    return out
+
+
 def checker(h, w, block):
     yy, xx = np.mgrid[0:h, 0:w]
     return ((yy // block + xx // block) % 2).astype(bool)
@@ -892,7 +998,8 @@ def screen_mask(hud: np.ndarray, w: int, h: int) -> np.ndarray:
 PIVOT_OFFSET = 0.1  # blocks: Minecraft before 1.14 renders first person from this far behind the eye
 
 
-def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov_fixed=None, pivot=None):
+def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov_fixed=None, pivot=None,
+        gain0=None):
     """Full refinement. yaw, pitch (rad) and fov0 (deg) come from the first solution; work holds
     full_gray.npy, full_bits.npy and screen_invalid.npy.
 
@@ -901,7 +1008,8 @@ def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov
     fov_fixed: vertical FOV in degrees if it is known; otherwise it is fitted.
     pivot: None for a camera that turns about its own centre. For Minecraft before 1.14 (camera 0.1
     blocks behind the pivot): the distance of the scene in blocks, or "auto" to take it from the size of
-    the targets, assuming they are one-block cubes. Returns a dict."""
+    the targets, assuming they are one-block cubes.
+    gain0: a gain map from an earlier run of the same setup, as the starting point. Returns a dict."""
     from multiprocessing import get_context
 
     with get_context("spawn").Pool(workers, _init, (str(work),)) as pool:
@@ -910,7 +1018,10 @@ def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov
         lc = max(1, int(round(np.log2(w / 320))))
         sub = np.arange(0, n, max(1, n // 1000))
         log("refine: coarse alignment and screen-fixed gain (vignette)")
-        for _ in range(3):
+        if gain0 is not None:
+            S.gain_path = str(work / "gain_0.npy")
+            np.save(S.gain_path, gain0)
+        for _ in range(3 if gain0 is None else 1):
             S.round(lc, (lc + 2, lc + 1, lc), frames=sub)
             S.round(lc, (lc + 1, lc), frames=sub)
             S.update_gain(sub)
@@ -1090,3 +1201,131 @@ def frame_sd(r: dict) -> np.ndarray:
         return formal
     k = np.median(np.abs(half[ok]) / 2 / formal[ok], 0) / 0.6745
     return formal * k
+
+
+def load_reference(run_dir) -> dict:
+    """What a finished run found out about the setup, for reuse on other videos of the same setup."""
+    import json
+    from pathlib import Path
+
+    run_dir = Path(run_dir)
+    summ = json.loads((run_dir / "summary.json").read_text())
+    z = np.load(run_dir / "work" / "refine.npz")
+    p = z["pano"]
+    screen = run_dir / "work" / "screen_invalid.npy"
+    return {"fov": float(summ["vfov_deg"]) if "f" not in z else fov_of(float(z["f"]), z["gain"].shape[0]),
+            "pivot_inv_depth": summ.get("pivot_inv_depth"), "gain": z["gain"], "B": z["B"],
+            "pano": Pano(float(p[0]), float(p[1]), float(p[2]), int(p[3]), int(p[4])),
+            "cost_median": float(np.nanmedian(z["cost"])),
+            "screen": np.load(screen) if screen.exists() else None, "dir": str(run_dir)}
+
+
+def run_tracked(work, ref, workers, log=print, targets=True):
+    """Solve a video against the panorama of an earlier run (same room, same place, same settings):
+    no first pass, no fitting of shared parameters. work holds full_gray.npy, full_bits.npy and
+    screen_invalid.npy. Returns the same kind of dict as run()."""
+    from multiprocessing import get_context
+
+    n, h, w = np.load(work / "full_gray.npy", mmap_mode="r").shape
+    with get_context("spawn").Pool(workers, _init, (str(work),)) as pool:
+        S = Solver(pool, workers, work, np.zeros(n), np.zeros(n), f_of(ref["fov"], h), log)
+        S.use_reference(ref)
+        lc = max(1, int(round(np.log2(w / 320))))
+        log(f"tracking against the panorama of {ref['dir']}")
+        S.track()
+        S.repair_all()
+        if not targets:
+            S.align_only((0,), split=64)
+        ratio = float(np.nanmedian(S.cost)) / max(ref["cost_median"], 1e-6)
+        if ratio > 1.6:
+            log(f"  WARNING: frames fit the reference panorama {ratio:.1f}x worse than its own video did. "
+                "Different place, room or settings? Then reuse only the settings, not the panorama.")
+        tlist, tpano = [], None
+        if targets:
+            log("refine: targets")
+            tpano, cand = S.find_targets(lv=lc)
+            tlist = S.build_layers(tpano, cand)
+            if tlist:
+                S.round_layered((0,), split=64)
+                if S.repair_all():
+                    S.round_layered((0,), split=64)
+                tlist = S.build_layers(tpano, cand)
+            else:
+                S.align_only((0,), split=64)
+            log(f"  {len(tlist)} targets")
+        return {"tilt_left": np.zeros(3), "pivot_inv_depth": None if S.rho is None else float(S.rho[0]), "yaw": S.yaw,
+                "pitch": S.pitch, "f": S.f, "fov": fov_of(S.f, h), "cost": S.cost, "cov": S.cov, "half": S.half,
+                "gain": ref["gain"], "B": ref["B"], "pano": ref["pano"], "targets": tlist, "targets_pano": tpano,
+                "fov_scan": [], "fit_vs_reference": ratio}
+
+
+def bootstrap(work, fov_guess, log=print, zone=(0.55, 0.45)):
+    """First solution without chaining: build a low-resolution panorama while going through the video
+    and fit every new frame to what is there so far, starting from the frame before.
+
+    Frame-to-frame steps add up their errors and need the wall edges to be pulled back, which can slip
+    by 90 degrees (it does on very wide views). Fitting to a growing panorama has nothing to add up.
+    The first frame defines yaw 0; its pitch comes from the vanishing points of the edges if they can be
+    read, else 0. zone: the lower right part of the screen (from these fractions on) is ignored, where a
+    first-person arm is drawn. Returns yaw, pitch (rad)."""
+    from . import manhattan as mh
+
+    _init(str(work))
+    n, h, w = _G["gray"].shape
+    f = f_of(fov_guess, h)
+    lc = max(1, int(round(np.log2(w / 320))))
+    cam = Cam(w, h, f, f).level(lc)
+    res = 1.2 * cam.fx
+    pano = Pano(-np.pi, -np.pi / 2, res, int(np.ceil(2 * np.pi * res)), int(np.ceil(np.pi * res)) + 1)
+    dirs = pano.dirs()
+    S = np.zeros((pano.h, pano.w), np.float32)
+    Wt = np.zeros((pano.h, pano.w), np.float32)
+    levels = (lc + 2, lc + 1, lc)
+    arm = np.zeros((h, w), np.float32)
+    arm[int(zone[1] * h):, int(zone[0] * w):] = 1
+
+    def frame(t):
+        g = np.asarray(_G["gray"][t]).astype(np.float32)
+        bad = np.maximum(frame_invalid(t).astype(np.float32), arm)
+        return {lv - lc: (downscale(g, lv), downscale(1 - bad, lv) > 0.999) for lv in levels}, downscale(bad, lc)
+
+    # pitch of the first frames from the room's edges (the yaw of frame 0 is the reference anyway)
+    pitch0 = []
+    c1 = Cam(w, h, f, f).level(int(round(np.log2(w / 640))))
+    for t in range(0, min(n, 60), 6):
+        g = downscale(np.asarray(_G["gray"][t]), int(round(np.log2(w / 640))))
+        okm = downscale(1 - np.maximum(frame_invalid(t).astype(np.float32), arm), int(round(np.log2(w / 640)))) > 0.999
+        fit = mh.orient(mh.segments(g, okm), c1.fx, (c1.w - 1) / 2, (c1.h - 1) / 2)
+        if fit is not None and fit[2] >= 0.5:
+            pitch0.append(fit[1])
+    y, p = 0.0, float(np.median(pitch0)) if len(pitch0) >= 3 else 0.0
+    yaw, pitch = np.zeros(n), np.zeros(n)
+    recent, lost = [], 0
+    for t in range(n):
+        pyr, bad = frame(t)
+        good = True
+        if t > 0:
+            valid = (Wt >= 1)
+            model = Model(pano, np.where(valid, S / np.maximum(Wt, 1), 0), valid, (2, 1, 0))
+            y2, p2, info = align_frame(pyr, y, p, cam, model, (2, 1, 0), stride0=1)
+            fits = lambda i: np.isfinite(i["cost"]) and not i.get("fail") and (
+                len(recent) < 10 or i["cost"] < 3 * np.median(recent))
+            good = fits(info)
+            if not good:  # lost (a flick too fast to follow): search around the last direction
+                grid = [(y + dy, p + dp) for dy in np.radians(np.arange(-64, 65, 8.0))
+                        for dp in np.radians(np.arange(-24, 25, 8.0))]
+                y2, p2, info = locate(pyr, cam, model, (2, 1, 0), grid)
+                good = fits(info)
+            if good:
+                y, p = y2, p2
+                recent = (recent + [info["cost"]])[-60:]
+            else:
+                lost += 1
+        yaw[t], pitch[t] = y, p
+        if good:  # only frames that fit go into the panorama
+            (u0, v0, u1, v1), val, ok = splat(pyr[0][0], bad, cam2world(np.array(y), np.array(p)), cam, pano, dirs)
+            S[v0:v1, u0:u1] += np.where(ok, val, 0)
+            Wt[v0:v1, u0:u1] += ok
+    log(f"first pass (growing panorama, fov {fov_guess:g}): yaw {np.degrees(yaw.min()):.0f} to {np.degrees(yaw.max()):.0f}, "
+        f"pitch {np.degrees(pitch.min()):.0f} to {np.degrees(pitch.max()):.0f} deg; {lost} of {n} frames did not fit")
+    return yaw, pitch

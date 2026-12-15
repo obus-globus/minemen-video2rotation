@@ -37,6 +37,8 @@ vanishing.
   import the code when their pool starts, so editing `vrot/` while a run is still in its first pass
   gives the refinement workers different code than their parent.
 - Scripts that start a pool need an `if __name__ == "__main__":` guard, or every worker reruns them.
+- Stopping a run: kill the whole process group, not only the parent. Pool workers whose parent was
+  killed keep going on their own (they showed up as dozens of stray processes eating every core).
 - Focal length and angular scale nearly cancel each other. Things that were tried and made it worse
   are listed in [accuracy.md](accuracy.md); read that before simplifying `Solver.fit_globals`.
 - After changing `refine.py`, `pano.py` or `targets.py`, rerun both ground-truth checks and compare

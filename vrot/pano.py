@@ -80,7 +80,11 @@ class Pano:
         reach = max(reach, np.arctan(hx))
         y0, y1 = yaw.min() - reach - margin, yaw.max() + reach + margin
         if y1 - y0 >= 2 * np.pi:
-            raise ValueError("camera sweeps the full circle; panorama refinement needs yaw span + FOV < 360 deg")
+            # Very wide views (or looking steeply up or down) reach all the way round. Use the full circle,
+            # centred on the trajectory; there is no wrap-around, so the seam is directly behind the
+            # camera, where only the far corners of a few frames get cut off.
+            y0 = (yaw.min() + yaw.max()) / 2 - np.pi
+            return Pano(float(y0), float(p0), res, int(np.floor(2 * np.pi * res)), int(np.ceil((p1 - p0) * res)) + 1)
         return Pano(float(y0), float(p0), res, int(np.ceil((y1 - y0) * res)) + 1, int(np.ceil((p1 - p0) * res)) + 1)
 
     def level(self, lv: int) -> "Pano":
@@ -96,12 +100,12 @@ class Pano:
         return cp * np.sin(yaw)[None], np.broadcast_to(sp, (self.h, self.w)).copy(), cp * np.cos(yaw)[None]
 
     def uv(self, dx, dy, dz):
-        u = (np.arctan2(dx, dz) - self.yaw0) * self.res
+        u = np.mod(np.arctan2(dx, dz) - self.yaw0, 2 * np.pi) * self.res  # yaw0 is the left edge
         v = (np.arctan2(dy, np.sqrt(dx * dx + dz * dz)) - self.pit0) * self.res
         return u.astype(np.float32), v.astype(np.float32)
 
     def uv_of(self, yaw, pitch):
-        return (np.asarray(yaw) - self.yaw0) * self.res, (np.asarray(pitch) - self.pit0) * self.res
+        return np.mod(np.asarray(yaw) - self.yaw0, 2 * np.pi) * self.res, (np.asarray(pitch) - self.pit0) * self.res
 
 
 def _dir_of(q, yaw, pitch):

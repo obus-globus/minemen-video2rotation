@@ -94,6 +94,39 @@ speed and acceleration graphs. On top of that:
   sticks to the walls.
 - `--all` turns on all three.
 
+## Long recordings
+
+The pipeline works on one run at a time (about half a minute). For a long session:
+
+1. Split it into runs:
+
+   ```
+   uv run python tools/split_runs.py session.mp4 runs --reencode
+   ```
+
+   This is made for the minemen.club aim trainer: a run is the stretch where the action bar shows the
+   score and the timer. It writes one video per run and a `runs.json` with mode, difficulty, length and
+   exact times. Without `--reencode` the cuts are stream copies that start at the keyframe before the
+   run, a few seconds early. Mode names need `tesseract` on the PATH.
+
+2. Solve one run in full, then reuse what it found for the others:
+
+   ```
+   uv run vrot runs/run01_static-clicking-hard.mp4 -o out/run01 --legacy-camera
+   uv run vrot runs/run02_static-clicking-normal.mp4 -o out/run02 --reuse out/run01 --reuse-panorama
+   ```
+
+   - `--reuse RUNDIR` takes the FOV, the vignette map and the scene distance from a finished run of
+     the same player and settings instead of fitting them again.
+   - `--reuse-panorama` also takes that run's panorama and skips the first pass: each frame is only
+     fitted to it. This is several times faster. It is only right if the player stands in the same
+     place in the same room; `summary.json` has `fit_cost_vs_reused_run`, and a warning is printed
+     when the new video fits the old panorama clearly worse than its own video did.
+
+If the first pass fails on a video (the log ends in a yaw range of hundreds of degrees, seen on very
+wide views such as Quake Pro), use `--first-pass mosaic --fov-guess 110`: instead of chaining
+frame-to-frame steps it fits every frame to a panorama that grows along the video.
+
 ## Examples
 
 `examples/` has two real clips of an aim trainer (Minecraft 1.8, "Static Clicking", 720p60, 33 s

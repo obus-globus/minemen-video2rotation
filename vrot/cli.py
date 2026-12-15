@@ -95,6 +95,193 @@ def anchored(segs, rv, f, h, w):
     return y0, p0, fixes
 
 
+def write_csv(out, i0, t, yaw_d, pitch_d, sd=None, fit_cost=None):
+    with open(out / "rotations.csv", "w", newline="") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(["frame", "time_s", "yaw_deg", "pitch_deg", "yaw_speed_dps", "pitch_speed_dps"]
+                    + ([] if sd is None else ["yaw_sd_deg", "pitch_sd_deg", "fit_cost"]))
+        ys, ps = np.gradient(yaw_d, t), np.gradient(pitch_d, t)
+        for i in range(len(t)):
+            wr.writerow([i + i0, f"{t[i]:.4f}", f"{yaw_d[i]:.4f}", f"{pitch_d[i]:.4f}", f"{ys[i]:.2f}", f"{ps[i]:.2f}"]
+                        + ([] if sd is None else [f"{sd[i, 0]:.4f}", f"{sd[i, 1]:.4f}", f"{fit_cost[i]:.2f}"]))
+
+
+def refined_summary(refined, yaw_d, pitch_d):
+    """The summary.json entries that describe a refined solution."""
+    from . import lattice, refine
+
+    half = np.degrees(refined["half"])
+    half = half[np.isfinite(half).all(1)]
+    rsd = 1.4826 * np.median(np.abs(half - np.median(half, 0)), 0) / 2 if len(half) else np.full(2, np.nan)
+    p95 = np.percentile(np.abs(half), 95, axis=0) / 2 if len(half) else np.full(2, np.nan)
+    tilt = refined["tilt_left"]
+    cost = refined["cost"]
+    out = {
+        "targets": len(refined["targets"]),
+        "poor_fit_frames": int(np.sum(cost > 3 * np.nanmedian(cost))),
+        "poor_fit_note": "frames whose fit_cost is over 3x the median: usually the middle of a very fast "
+                         "flick, where the picture is smeared; their angles are less certain",
+        "camera_model": ("turning about its own centre" if refined["pivot_inv_depth"] is None else
+                         "Minecraft before 1.14: centre 0.1 blocks behind the pivot"),
+        "pivot_inv_depth": refined["pivot_inv_depth"],
+        "scene_distance_blocks": (None if not refined["pivot_inv_depth"] else
+                                  round(refine.PIVOT_OFFSET / refined["pivot_inv_depth"], 2)),
+        "precision_note": "noise of one frame's angle, from fitting two halves of its pixels separately; "
+                          "does not include errors shared by all frames (focal length, absolute offset)",
+        "yaw_noise_deg": round(float(rsd[0]), 4), "pitch_noise_deg": round(float(rsd[1]), 4),
+        "yaw_noise_deg_p95": round(float(p95[0]), 4), "pitch_noise_deg_p95": round(float(p95[1]), 4),
+        "leftover_tilt_deg": [round(float(np.degrees(tilt[0])), 3), round(float(np.degrees(tilt[2])), 3)],
+    }
+    step = lattice.find_step(yaw_d, pitch_d)
+    out["mouse_step"] = None if step is None else {
+        "step_deg": round(step[0], 5), "strength": round(step[1], 3), "chance_level": round(step[2], 3),
+        "minecraft_sensitivity_percent": round(lattice.sensitivity_percent(step[0]), 1),
+        "note": "angle per mouse count, found as a lattice in the frame-to-frame changes"}
+    if step is not None:
+        log(f"mouse step {step[0]:.4f} deg per count (lattice strength {step[1]:.2f}): Minecraft sensitivity "
+            f"{lattice.sensitivity_percent(step[0]):.0f} %")
+    return out
+
+
+def save_refined(out, work, refined):
+    """targets.pkl, panorama.png and work/refine.npz (what --reuse reads) of a refined solution."""
+    import cv2
+
+    from . import targets as tg
+
+    tg.save(out / "targets.pkl", refined["targets_pano"] or refined["pano"], refined["targets"])
+    pn = refined["pano"]
+    np.savez(work / "refine.npz", B=refined["B"], gain=refined["gain"], half=refined["half"], cost=refined["cost"],
+             pano=np.array([pn.yaw0, pn.pit0, pn.res, pn.w, pn.h]), f=refined["f"])
+    cv2.imwrite(str(out / "panorama.png"), np.nan_to_num(refined["B"]).clip(0, 255).astype(np.uint8))
+
+
+def finish(args, out, work, keep_dir):
+    """Move what is worth keeping out of a scratch directory and delete the big temporary files."""
+    if work != keep_dir:
+        import shutil
+
+        for name in ("first_pass.csv", "refine.npz", "static_mask.png", "screen_invalid.npy", "solution.npz"):
+            if (work / name).exists():
+                shutil.copy(work / name, keep_dir / name)
+        if not args.keep_work:
+            shutil.rmtree(work, ignore_errors=True)
+            return
+    if not args.keep_work:
+        for g in work.glob("gain_*.npy"):
+            g.unlink()
+        for name in ("gray.npy", "lowsat.npy", "mask.npy", "full_gray.npy", "full_bits.npy", "bg_prior.npy",
+                     "model.npz", "model_presence.npz", "model_cross0.npz", "model_cross1.npz", "runs.npy", "layers.pkl"):
+            (work / name).unlink(missing_ok=True)
+
+
+def main_tracked(args, out, work, keep_dir, ref):
+    """--reuse RUN --reuse-panorama: no first pass; every frame is fitted to RUN's panorama."""
+    import cv2
+
+    from . import refine
+    from .plot import plot
+
+    cap = cv2.VideoCapture(str(args.video))
+    if not cap.isOpened():
+        raise SystemExit(f"cannot open {args.video}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    i0 = int(round(args.start * fps))
+    i1 = total if args.end is None else min(total, int(round(args.end * fps)) + 1)
+    log(f"decoding {args.video} at full resolution")
+    n, h, w = refine.decode_full(args.video, work, i0, i1, tuple(int(v) for v in args.target_hsv.split(",")))
+    if ref["screen"] is None or ref["screen"].shape != (h, w):
+        raise SystemExit("the reused run has no screen mask of this video's size (work/screen_invalid.npy)")
+    screen = ref["screen"].copy()
+    for x0, y0, x1, y1 in [tuple(int(v) for v in r.split(",")) for r in args.mask]:
+        screen[y0:y1, x0:x1] = True
+    np.save(work / "screen_invalid.npy", screen)
+    refined = refine.run_tracked(work, ref, args.workers, log, targets=not args.no_targets)
+    t = (np.arange(n) + i0) / fps
+    yaw_d, pitch_d = np.degrees(refined["yaw"]), np.degrees(refined["pitch"])
+    write_csv(out, i0, t, yaw_d, pitch_d, refine.frame_sd(refined), refined["cost"])
+    summary = {
+        "video": str(args.video), "frames": n, "fps": fps, "start_frame": i0, "vfov_deg": round(refined["fov"], 2),
+        "fov_estimated": False, "reused_from": ref["dir"], "reused": "settings and panorama",
+        "fit_cost_vs_reused_run": round(refined["fit_vs_reference"], 2),
+        "yaw_reference": "same as the reused run", "pitch_reference": "same as the reused run", "refined": True,
+    }
+    summary.update(refined_summary(refined, yaw_d, pitch_d))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    save_refined(out, work, refined)
+    log("wrote", out / "rotations.csv")
+    plot(out, t, yaw_d, pitch_d, args.title or args.video.name, refined["fov"], True)
+    if args.overlay:
+        from .overlay import render
+
+        render(args.video, out, step=10.0)
+    finish(args, out, work, keep_dir)
+
+
+def main_mosaic(args, out, work, keep_dir, ref):
+    """--first-pass mosaic: the first solution comes from a growing panorama instead of chained
+    frame-to-frame steps (refine.bootstrap), then the usual refinement."""
+    import cv2
+
+    from . import refine
+    from .plot import plot
+    from .video import hud_mask
+
+    cap = cv2.VideoCapture(str(args.video))
+    if not cap.isOpened():
+        raise SystemExit(f"cannot open {args.video}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 60.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    i0 = int(round(args.start * fps))
+    i1 = total if args.end is None else min(total, int(round(args.end * fps)) + 1)
+    log(f"decoding {args.video} at full resolution")
+    n, h, w = refine.decode_full(args.video, work, i0, i1, tuple(int(v) for v in args.target_hsv.split(",")))
+    full = np.load(work / "full_gray.npy", mmap_mode="r")
+    small = np.stack([cv2.resize(full[i], (640, int(round(h * 640 / w / 2)) * 2), interpolation=cv2.INTER_AREA)
+                      for i in range(0, n, max(1, n // 600))])
+    screen = refine.screen_mask(hud_mask(small), w, h)
+    for x0, y0, x1, y1 in [tuple(int(v) for v in r.split(",")) for r in args.mask]:
+        screen[y0:y1, x0:x1] = True
+    np.save(work / "screen_invalid.npy", screen)
+    auto = args.fov == "auto"
+    fov0 = args.fov_guess if auto else float(args.fov)
+    use_mh = not args.no_manhattan
+    yaw, pitch = refine.bootstrap(work, fov0, log)
+    np.savetxt(work / "first_pass.csv", np.c_[np.arange(n) + i0, np.degrees(yaw), np.degrees(pitch)], delimiter=",",
+               header="frame,yaw_deg,pitch_deg", comments="", fmt=["%d", "%.4f", "%.4f"])
+    pivot = (args.scene_distance or "auto") if args.legacy_camera else None
+    if ref is not None and ref["pivot_inv_depth"] and not args.scene_distance:
+        pivot = refine.PIVOT_OFFSET / ref["pivot_inv_depth"]
+    refined = refine.run(work, yaw, pitch, fov0, args.workers, log, targets=not args.no_targets, axes=use_mh,
+                         fov_fixed=None if auto else fov0, pivot=pivot, gain0=None if ref is None else ref["gain"])
+    tilt = refined["tilt_left"]
+    if use_mh:
+        refine.shift_yaw(refined, tilt[1] - np.radians(90) * np.round(np.median(refined["yaw"] + tilt[1]) / np.radians(90)))
+    t = (np.arange(n) + i0) / fps
+    yaw_d, pitch_d = np.degrees(refined["yaw"]), np.degrees(refined["pitch"])
+    write_csv(out, i0, t, yaw_d, pitch_d, refine.frame_sd(refined), refined["cost"])
+    summary = {
+        "video": str(args.video), "frames": n, "fps": fps, "start_frame": i0, "vfov_deg": round(refined["fov"], 2),
+        "fov_estimated": auto, "first_pass": {"method": "growing panorama", "vfov_deg": fov0},
+        "yaw_reference": ("modulo 90: 0 = facing straight along a world axis (Minecraft yaw mod 90)"
+                          if use_mh else "relative to the first frame"),
+        "pitch_reference": "absolute, Minecraft convention (+ = down)" if use_mh else "relative to the first frame",
+        "refined": True, "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
+        "reused_from": None if ref is None else ref["dir"], "reused": None if ref is None else "settings",
+    }
+    summary.update(refined_summary(refined, yaw_d, pitch_d))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    save_refined(out, work, refined)
+    log("wrote", out / "rotations.csv")
+    plot(out, t, yaw_d, pitch_d, args.title or args.video.name, refined["fov"], use_mh)
+    if args.overlay:
+        from .overlay import render
+
+        render(args.video, out, step=10.0)
+    finish(args, out, work, keep_dir)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("video", type=Path)
@@ -105,6 +292,10 @@ def main(argv=None):
     p.add_argument("--fov-guess", type=float, default=70.0,
                    help="with --fov auto: where the first pass starts looking (default 70). Set it near the real "
                         "value for very wide views such as Quake Pro, where starting from 70 can fail")
+    p.add_argument("--first-pass", choices=("chain", "mosaic"), default="chain",
+                   help="how the first rough solution is found. chain: frame-to-frame steps pulled straight by the "
+                        "wall edges. mosaic: every frame is fitted to a panorama that grows along the video; use it "
+                        "when chain ends in 'camera sweeps the full circle' (seen on very wide views)")
     p.add_argument("--no-manhattan", action="store_true",
                    help="scene is not axis-aligned (not Minecraft-like): skip edge-based drift correction; "
                         "yaw/pitch are then relative to the first frame and will drift")
@@ -127,6 +318,12 @@ def main(argv=None):
                    help="with --legacy-camera: typical distance from the player to what is on screen, in blocks")
     p.add_argument("--target-hsv", default="12,35,120,80",
                    help="h0,h1,s_min,v_min (OpenCV HSV) of aim-trainer targets, used by the refinement and vrot-stats")
+    p.add_argument("--reuse", type=Path, default=None, metavar="RUNDIR",
+                   help="take FOV, vignette map and scene distance from a finished run of the same player and "
+                        "settings instead of fitting them again")
+    p.add_argument("--reuse-panorama", action="store_true",
+                   help="with --reuse: also take that run's panorama and skip the first pass. Only right if the "
+                        "camera stands in the same place in the same room; a warning tells if it does not fit")
     p.add_argument("--overlay", action="store_true", help="also render overlay.mp4 (world grid drawn on the video)")
     p.add_argument("--keep-work", action="store_true", help="keep the decoded-frame memmaps in OUTDIR/work")
     p.add_argument("--scratch", type=Path, default=None,
@@ -144,6 +341,18 @@ def main(argv=None):
         work = args.scratch / f"vrot_{os.getpid()}"
         work.mkdir(parents=True, exist_ok=True)
     rects = [tuple(int(v) for v in r.split(",")) for r in args.mask]
+    ref = None
+    if args.reuse is not None:
+        from . import refine as _refine
+
+        ref = _refine.load_reference(args.reuse)
+        if args.reuse_panorama:
+            return main_tracked(args, out, work, keep_dir, ref)
+        args.fov = str(ref["fov"])  # known: the first pass and the refinement take it as given
+    elif args.reuse_panorama:
+        raise SystemExit("--reuse-panorama needs --reuse RUNDIR")
+    if args.first_pass == "mosaic":
+        return main_mosaic(args, out, work, keep_dir, ref)
 
     global _F
     log(f"decoding {args.video}")
@@ -210,7 +419,7 @@ def main(argv=None):
     refined = None
     sd = None
     if not args.no_refine:
-        from . import refine, targets as tg
+        from . import refine
         from .video import hud_mask
 
         log("decoding at full resolution")
@@ -226,9 +435,12 @@ def main(argv=None):
             for name in ("gray.npy", "lowsat.npy", "mask.npy"):
                 (work / name).unlink(missing_ok=True)
         try:
+            pivot = (args.scene_distance or "auto") if args.legacy_camera else None
+            if ref is not None and ref["pivot_inv_depth"] and not args.scene_distance:
+                pivot = refine.PIVOT_OFFSET / ref["pivot_inv_depth"]  # the reused run's camera model and distance
             refined = refine.run(work, yaw, pitch, fov, args.workers, log, targets=not args.no_targets, axes=use_mh,
-                                 fov_fixed=None if auto else float(args.fov),
-                                 pivot=(args.scene_distance or "auto") if args.legacy_camera else None)
+                                 fov_fixed=None if auto else float(args.fov), pivot=pivot,
+                                 gain0=None if ref is None else ref["gain"])
         except ValueError as e:  # e.g. a full 360-degree sweep
             log(f"refinement skipped: {e}")
     if refined is not None:
@@ -239,13 +451,7 @@ def main(argv=None):
             refine.shift_yaw(refined, tilt[1] - np.radians(90) * np.round(np.median(yaw + tilt[1]) / np.radians(90)))
         yaw = refined["yaw"]
         sd = refine.frame_sd(refined)
-        tg.save(out / "targets.pkl", refined["targets_pano"] or refined["pano"], refined["targets"])
-        pn = refined["pano"]
-        np.savez(work / "refine.npz", B=refined["B"], gain=refined["gain"], half=refined["half"], cost=refined["cost"],
-                 pano=np.array([pn.yaw0, pn.pit0, pn.res, pn.w, pn.h]), f=refined["f"])
-        import cv2
-
-        cv2.imwrite(str(out / "panorama.png"), np.nan_to_num(refined["B"]).clip(0, 255).astype(np.uint8))
+        save_refined(out, work, refined)
     elif use_mh:
         # yaw is only known modulo 90 (which world axis we face is invisible); centre it on 0
         yaw -= np.radians(90) * np.round(np.median(yaw) / np.radians(90))
@@ -253,14 +459,7 @@ def main(argv=None):
 
     t = (np.arange(n) + i0) / fps
     yaw_d, pitch_d = np.degrees(yaw), np.degrees(pitch)
-    with open(out / "rotations.csv", "w", newline="") as fh:
-        wr = csv.writer(fh)
-        wr.writerow(["frame", "time_s", "yaw_deg", "pitch_deg", "yaw_speed_dps", "pitch_speed_dps"]
-                    + ([] if sd is None else ["yaw_sd_deg", "pitch_sd_deg", "fit_cost"]))
-        ys, ps = np.gradient(yaw_d, t), np.gradient(pitch_d, t)
-        for i in range(n):
-            wr.writerow([i + i0, f"{t[i]:.4f}", f"{yaw_d[i]:.4f}", f"{pitch_d[i]:.4f}", f"{ys[i]:.2f}", f"{ps[i]:.2f}"]
-                        + ([] if sd is None else [f"{sd[i, 0]:.4f}", f"{sd[i, 1]:.4f}", f"{refined['cost'][i]:.2f}"]))
+    write_csv(out, i0, t, yaw_d, pitch_d, sd, None if refined is None else refined["cost"])
     fix_resid = None
     if fixes is not None and len(fixes):
         ft = fixes[:, 0].astype(int)
@@ -279,39 +478,11 @@ def main(argv=None):
         "refined": refined is not None,
     }
     if refined is not None:
-        half = np.degrees(refined["half"])
-        half = half[np.isfinite(half).all(1)]
-        rsd = 1.4826 * np.median(np.abs(half - np.median(half, 0)), 0) / 2
-        summary.update({
-            "first_pass": first,
-            "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
-            "targets": len(refined["targets"]),
-            "poor_fit_frames": int(np.sum(refined["cost"] > 3 * np.nanmedian(refined["cost"]))),
-            "poor_fit_note": "frames whose fit_cost is over 3x the median: usually the middle of a very fast "
-                             "flick, where the picture is smeared; their angles are less certain",
-            "camera_model": ("turning about its own centre" if refined["pivot_inv_depth"] is None else
-                             "Minecraft before 1.14: centre 0.1 blocks behind the pivot"),
-            "pivot_inv_depth": refined["pivot_inv_depth"],
-            "scene_distance_blocks": (None if not refined["pivot_inv_depth"] else
-                                      round(refine.PIVOT_OFFSET / refined["pivot_inv_depth"], 2)),
-            "precision_note": "noise of one frame's angle, from fitting two halves of its pixels separately; "
-                              "does not include errors shared by all frames (focal length, absolute offset)",
-            "yaw_noise_deg": round(float(rsd[0]), 4), "pitch_noise_deg": round(float(rsd[1]), 4),
-            "yaw_noise_deg_p95": round(float(np.percentile(np.abs(half[:, 0]), 95) / 2), 4),
-            "pitch_noise_deg_p95": round(float(np.percentile(np.abs(half[:, 1]), 95) / 2), 4),
-            "leftover_tilt_deg": [round(float(np.degrees(tilt[0])), 3), round(float(np.degrees(tilt[2])), 3)],
-        })
-    if refined is not None:
-        from . import lattice
-
-        step = lattice.find_step(yaw_d, pitch_d)
-        summary["mouse_step"] = None if step is None else {
-            "step_deg": round(step[0], 5), "strength": round(step[1], 3), "chance_level": round(step[2], 3),
-            "minecraft_sensitivity_percent": round(lattice.sensitivity_percent(step[0]), 1),
-            "note": "angle per mouse count, found as a lattice in the frame-to-frame changes"}
-        if step is not None:
-            log(f"mouse step {step[0]:.4f} deg per count (lattice strength {step[1]:.2f}): Minecraft sensitivity "
-                f"{lattice.sensitivity_percent(step[0]):.0f} %")
+        summary.update({"first_pass": first,
+                        "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
+                        "reused_from": None if ref is None else ref["dir"],
+                        "reused": None if ref is None else "settings"})
+        summary.update(refined_summary(refined, yaw_d, pitch_d))
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     np.savez(work / "solution.npz", t=t, yaw=yaw_d, pitch=pitch_d, cost=cost, ov=ov, rv=rv, resid=resid,
              fixes=np.zeros((0, 4)) if fixes is None else fixes,
@@ -326,18 +497,4 @@ def main(argv=None):
 
         render(args.video, out, step=10.0)
         log("wrote", out / "overlay.mp4")
-    if work != keep_dir:
-        import shutil
-
-        for name in ("first_pass.csv", "refine.npz", "static_mask.png", "screen_invalid.npy", "solution.npz"):
-            if (work / name).exists():
-                shutil.copy(work / name, keep_dir / name)
-        if not args.keep_work:
-            shutil.rmtree(work, ignore_errors=True)
-            return
-    if not args.keep_work:
-        for g in work.glob("gain_*.npy"):
-            g.unlink()
-        for name in ("gray.npy", "lowsat.npy", "mask.npy", "full_gray.npy", "full_bits.npy", "bg_prior.npy",
-                     "model.npz", "model_presence.npz", "model_cross0.npz", "model_cross1.npz", "runs.npy", "layers.pkl"):
-            (work / name).unlink(missing_ok=True)
+    finish(args, out, work, keep_dir)
