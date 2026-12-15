@@ -102,6 +102,9 @@ def main(argv=None):
     p.add_argument("--fov", default="auto",
                    help="effective vertical FOV in degrees (Minecraft's FOV setting times its FOV effects, "
                         "e.g. x1.2 with Speed II), or 'auto' to fit it")
+    p.add_argument("--fov-guess", type=float, default=70.0,
+                   help="with --fov auto: where the first pass starts looking (default 70). Set it near the real "
+                        "value for very wide views such as Quake Pro, where starting from 70 can fail")
     p.add_argument("--no-manhattan", action="store_true",
                    help="scene is not axis-aligned (not Minecraft-like): skip edge-based drift correction; "
                         "yaw/pitch are then relative to the first frame and will drift")
@@ -156,7 +159,7 @@ def main(argv=None):
 
     auto = args.fov == "auto"
     use_mh = not args.no_manhattan
-    fov = 70.0 if auto else float(args.fov)
+    fov = args.fov_guess if auto else float(args.fov)
     fov_curve = None
     with get_context("spawn").Pool(args.workers, _init_worker, (str(work), i0, i1)) as pool:
         segs = pool.map(_segments, range(n), chunksize=32) if use_mh else None
@@ -165,9 +168,9 @@ def main(argv=None):
         if auto and use_mh:
             f_pass = f_of(fov, h)
             guess = fov
-            for fovs, search in ((np.arange(50, 111, 4.0), 6.0), (None, 3.0)):
+            for fovs, search in ((np.arange(max(30, fov - 20), min(150, fov + 41) + 1, 4.0), 6.0), (None, 3.0)):
                 if fovs is None:
-                    fovs = np.arange(max(30, round(guess) - 5), min(110, round(guess) + 5) + 1, 1.0)
+                    fovs = np.arange(max(30, round(guess) - 5), min(150, round(guess) + 5) + 1, 1.0)
                 f_g = f_of(guess, h)
                 y0, p0, _ = anchored(segs, rv * (f_pass / f_g), f_g, h, w)
                 slope = mh.fov_slope(segs, rv, f_pass, h, (w - 1) / 2, (h - 1) / 2, y0, p0, fovs, search=search)

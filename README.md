@@ -6,7 +6,9 @@ It was built for Minecraft aim-trainer and PvP clips where the player stands sti
 On top of the angles it finds the targets, hits and clicks, computes aim statistics per shot, and can
 draw all of it back onto the video.
 
-![An annotated frame: flick vectors, target outline, world grid, speed and acceleration graphs](docs/images/annotated.jpg)
+![Six seconds of annotated output: flick vectors, target outlines, world grid, speed and acceleration graphs](docs/images/annotated.gif)
+
+The full annotated clip is [`examples/static-clicking-1-annotated.mp4`](examples/static-clicking-1-annotated.mp4).
 
 Checked against ground truth (a rendered scene with exact angles and a real Minecraft 1.8.9 client
 driven by known mouse counts): differences between angles are good to about 0.01° plus 0.1–0.25 % of
