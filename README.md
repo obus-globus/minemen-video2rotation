@@ -1,0 +1,123 @@
+# vrot
+
+Camera yaw and pitch for every frame of a first-person video, measured from the footage alone.
+
+It was built for Minecraft aim-trainer and PvP clips where the player stands still and only turns.
+On top of the angles it finds the targets, hits and clicks, computes aim statistics per shot, and can
+draw all of it back onto the video.
+
+Checked against ground truth (a rendered scene with exact angles and a real Minecraft 1.8.9 client
+driven by known mouse counts): differences between angles are good to about 0.01° plus 0.1–0.25 % of
+the angle, the absolute direction to about 0.2°. Details and how to repeat the measurement are in
+[docs/accuracy.md](docs/accuracy.md).
+
+## Requirements
+
+- Python 3.14 and [uv](https://docs.astral.sh/uv/)
+- ffmpeg on the PATH (for the annotated videos)
+- The video must show a camera that turns but does not move, in a scene of axis-aligned blocks.
+  720p at 60 fps and around 1 Mbit/s is enough.
+
+```
+git clone https://github.com/obus-globus/video-rotations
+cd video-rotations
+uv sync
+```
+
+## Use
+
+```
+uv run vrot clip.mp4 -o out --legacy-camera
+uv run vrot-stats clip.mp4 out --lmb-box 55,142,95,163
+uv run vrot-annotate clip.mp4 out --overshoot --target-labels
+```
+
+A 35 s clip takes about 15–20 minutes with 4–6 workers.
+
+### `vrot`: the angles
+
+Writes to the output directory:
+
+- `rotations.csv`: per frame the time, yaw, pitch, their speeds, a noise estimate and `fit_cost`.
+  Frames with a `fit_cost` far above the median are the middle of very fast flicks and less certain.
+- `rotations.png`, `aim_path.png`: graphs
+- `summary.json`: the fitted FOV, the camera model, the noise level, the mouse step if one was found
+- `panorama.png`: the static scene as one image. Sharp edges mean the angles are consistent.
+- `targets.pkl`: the targets with their outlines and life spans
+
+Yaw is positive to the right and only known modulo 90° (which wall you face cannot be seen in the
+video); 0 means facing straight along a world axis. Pitch is absolute and positive downwards, as in
+Minecraft.
+
+Options worth knowing:
+
+- `--legacy-camera`: the footage is from Minecraft before 1.14, for example a 1.8 PvP client. Those
+  versions draw first person from 0.1 blocks behind the point the camera turns about. Without the
+  flag, angles from such footage come out 0.5–1 % too small. The scene distance this needs is taken
+  from the targets' size, assuming one-block cubes, or from `--scene-distance BLOCKS`.
+- `--fov N`: use this vertical FOV instead of fitting it. N is the effective FOV: the setting times
+  the FOV effects (Speed II ×1.2, Speed I ×1.1, sprinting ×1.15, flying ×1.1).
+- `--start S`, `--end S`: only process part of the video.
+- `--mask x0,y0,x1,y1`: ignore a rectangle of the screen (source pixels, repeatable).
+- `--target-hsv h0,h1,s_min,v_min`: colour of the targets in OpenCV HSV. The default fits yellow
+  and orange cubes.
+- `--scratch DIR`: where the big temporary frame files go (about 2.5 MB per frame at 720p).
+  `/dev/shm` keeps them in RAM.
+- `--overlay`: also write `overlay.mp4`, a world-fixed 10° grid drawn on the footage.
+
+### `vrot-stats`: hits, clicks and aim statistics
+
+Needs a finished `vrot` run. Writes `shots.csv` (one row per hit), `stats.json` and `stats.png`.
+
+- A hit is a target that vanishes with the crosshair on it.
+- Clicks come from a keystroke overlay if the video has one: pass the rectangle of its left-mouse
+  indicator with `--lmb-box x0,y0,x1,y1`. Without it they are read from the first-person arm swing.
+  That misses clicks within about 150 ms of the previous swing, because Minecraft does not restart a
+  swing that is less than half done.
+- Per hit: time to target, time on target before the click, overshoot, distance of the click from
+  the target centre, path efficiency, peak speed. "On target" means the crosshair is inside the
+  target's outline, which is what the game's hit test checks.
+
+### `vrot-annotate`: the video
+
+Needs the `vrot` run and, for the vectors, `shots.csv`. Writes `annotated.mp4` with the previous,
+current and next flick drawn into the footage, the target outline, a velocity arrow and scrolling
+speed and acceleration graphs. `--overshoot` marks how far the crosshair went past the target,
+`--target-labels` puts the hit number and the time to reach and click next to each target.
+
+## How it works
+
+1. A rough first pass aligns each frame to the next, chains the small rotations, and anchors the
+   chain with the vanishing points of the block edges.
+2. All frames are then merged into one panorama of the static scene, and every frame is fitted to
+   that panorama at full resolution with only its own yaw and pitch free. The panorama is rebuilt
+   from the better angles and the fit repeated. Every frame is measured against the same scene, so
+   nothing drifts and nothing is smoothed over time.
+3. Along the way it estimates what all frames share: a screen-fixed brightness map (Minecraft's
+   vignette and translucent HUD panels), the focal length, the tilt of the world axes and, with
+   `--legacy-camera`, the pivot offset.
+4. Frames that still fit badly are refitted starting from their neighbours.
+5. Targets are found in panorama space, where a static target covers the same pixels for its whole
+   life, and are added to the scene model for a last round of fitting.
+
+[docs/development.md](docs/development.md) has the module layout, the camera model and the traps;
+[docs/accuracy.md](docs/accuracy.md) has the measurements and the approaches that were tried and dropped.
+
+## Limits
+
+- The camera must not move. Walking, strafing, crouching or a FOV change during the clip (starting
+  to sprint) break the model.
+- Scenes without axis-aligned edges need `--no-manhattan`, which skips the levelling; yaw and pitch
+  are then relative to the first frame.
+- The camera must not sweep a full circle: yaw range plus horizontal FOV has to stay under 360°.
+- The target finder expects targets that keep apart from each other. Targets that touch can be
+  merged.
+- `--legacy-camera` treats the scene as being at one distance. In a room where walls and targets
+  are at different distances this leaves a scale error of 0.1–0.25 %.
+
+## Testing accuracy
+
+- `tools/synth.py` renders a Minecraft-like aim room with exact angles; `tools/evaluate.py`
+  compares a run with it.
+- `tools/mc_drive.py` drives a real Minecraft client with exact mouse counts while the screen is
+  recorded; `tools/eval_counts.py` compares a run at every moment the camera holds still.

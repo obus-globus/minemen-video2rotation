@@ -99,7 +99,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("video", type=Path)
     p.add_argument("-o", "--out", type=Path, help="output dir (default: ./<video stem>_rotations)")
-    p.add_argument("--fov", default="auto", help="vertical FOV in degrees (Minecraft's FOV setting), or 'auto'")
+    p.add_argument("--fov", default="auto",
+                   help="effective vertical FOV in degrees (Minecraft's FOV setting times its FOV effects, "
+                        "e.g. x1.2 with Speed II), or 'auto' to fit it")
     p.add_argument("--no-manhattan", action="store_true",
                    help="scene is not axis-aligned (not Minecraft-like): skip edge-based drift correction; "
                         "yaw/pitch are then relative to the first frame and will drift")

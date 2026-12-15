@@ -45,7 +45,8 @@ records; the F3 screen confirmed 0.15 deg per count and that the camera returned
 thousands of moves. The truth is known wherever the camera holds still (86 holds in the first clip).
 
 ```
-# on the machine running the game, with DISPLAY set, game running and focused:
+# on the machine running the game, with DISPLAY set, game running and focused
+# (-i :0+X,Y is the top-left corner of the game window's content):
 ffmpeg -f x11grab -framerate 60 -video_size 1280x720 -i :0+321,200 -t 64 -c:v libx264 -preset ultrafast -crf 8 rec.mkv &
 python3 mc_drive.py 1 traj.json 90 18
 # here:
