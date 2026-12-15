@@ -5,3 +5,4 @@ __pycache__/
 *.npy
 *.npz
 runs/
+!examples/*.mp4

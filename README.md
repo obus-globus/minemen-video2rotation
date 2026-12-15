@@ -6,6 +6,8 @@ It was built for Minecraft aim-trainer and PvP clips where the player stands sti
 On top of the angles it finds the targets, hits and clicks, computes aim statistics per shot, and can
 draw all of it back onto the video.
 
+![An annotated frame: flick vectors, target outline, world grid, speed and acceleration graphs](docs/images/annotated.jpg)
+
 Checked against ground truth (a rendered scene with exact angles and a real Minecraft 1.8.9 client
 driven by known mouse counts): differences between angles are good to about 0.01° plus 0.1–0.25 % of
 the angle, the absolute direction to about 0.2°. Details and how to repeat the measurement are in
@@ -63,7 +65,7 @@ Options worth knowing:
   and orange cubes.
 - `--scratch DIR`: where the big temporary frame files go (about 2.5 MB per frame at 720p).
   `/dev/shm` keeps them in RAM.
-- `--overlay`: also write `overlay.mp4`, a world-fixed 10° grid drawn on the footage.
+- `--overlay`: also write `overlay.mp4`, the footage with only a world-fixed 10° grid drawn on it.
 
 ### `vrot-stats`: hits, clicks and aim statistics
 
@@ -82,8 +84,51 @@ Needs a finished `vrot` run. Writes `shots.csv` (one row per hit), `stats.json` 
 
 Needs the `vrot` run and, for the vectors, `shots.csv`. Writes `annotated.mp4` with the previous,
 current and next flick drawn into the footage, the target outline, a velocity arrow and scrolling
-speed and acceleration graphs. `--overshoot` marks how far the crosshair went past the target,
-`--target-labels` puts the hit number and the time to reach and click next to each target.
+speed and acceleration graphs. On top of that:
+
+- `--overshoot` marks how far the crosshair went past the target.
+- `--target-labels` puts the hit number and the time to reach and click next to each target.
+- `--grid [DEG]` draws a world-fixed yaw/pitch grid (10° by default). If the angles are right it
+  sticks to the walls.
+- `--all` turns on all three.
+
+## Examples
+
+`examples/` has two real clips of an aim trainer (Minecraft 1.8, "Static Clicking", 720p60, 33 s
+and 36 s) and the fully annotated output for the first one,
+[`examples/static-clicking-1-annotated.mp4`](examples/static-clicking-1-annotated.mp4).
+
+Clip 1 has a keystroke overlay, so every click is known exactly:
+
+```
+uv run vrot examples/static-clicking-1.mp4 -o out1 --legacy-camera
+uv run vrot-stats examples/static-clicking-1.mp4 out1 --lmb-box 55,142,95,163
+uv run vrot-annotate examples/static-clicking-1.mp4 out1 --all
+```
+
+This fits a FOV of 87.6° (a FOV setting of 73 with Speed II), puts the targets 8.0 blocks away, and
+finds 159 hits from 164 clicks. For every hit the crosshair is inside the target's outline within one
+game tick of the click.
+
+Clip 2 has no keystroke overlay, a different arm and motion blur; clicks are read from the arm swing:
+
+```
+uv run vrot examples/static-clicking-2.mp4 -o out2 --legacy-camera
+uv run vrot-stats examples/static-clicking-2.mp4 out2
+uv run vrot-annotate examples/static-clicking-2.mp4 out2 --all
+```
+
+This fits a FOV of 86.4° and finds 190 hits.
+
+What comes out for clip 1:
+
+| | |
+|---|---|
+| ![Yaw, pitch and speed over time](docs/images/rotations.png) | ![Aim statistics](docs/images/stats.png) |
+
+The panorama of the room that every frame is measured against (`panorama.png`, brightened here):
+
+![Panorama of the static scene](docs/images/panorama.jpg)
 
 ## How it works
 

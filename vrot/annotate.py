@@ -2,12 +2,15 @@
 
 Needs a finished vrot run; vectors also need shots.csv from vrot-stats.
 - previous flick (grey): previous target -> current target's start point
-- current flick (yellow): crosshair position at shot start -> current target, target circle shown
+- current flick (yellow): crosshair position at shot start -> current target
 - next flick (cyan, thin): current target -> next target
 - velocity (white arrow at the crosshair, 0.1 s of motion) and a fading 0.3 s trail
+- target outline (green): the real silhouette when the run has targets.pkl, else a circle
 Graphs below the frame: angular speed and acceleration (deg/s, deg/s^2) over a sliding window.
+Optional: --overshoot, --target-labels, --grid (a world-fixed yaw/pitch grid), or --all for all three.
 
-usage: vrot-annotate VIDEO OUTDIR [--no-vectors] [--no-graphs] [--window 3]
+usage: vrot-annotate VIDEO OUTDIR [--all] [--overshoot] [--target-labels] [--grid [DEG]]
+                     [--no-vectors] [--no-graphs] [--window 3]
 """
 
 import argparse
@@ -25,6 +28,7 @@ from .stats import local_xy
 
 GREY, YELLOW, CYAN, WHITE, GREEN = (170, 170, 170), (60, 210, 255), (255, 220, 80), (255, 255, 255), (90, 230, 90)
 RED, SOFTRED = (40, 40, 255), (90, 120, 255)
+GRID = (150, 175, 150)  # muted, so the grid stays in the background
 BLUE, ORANGE = (214, 120, 42), (52, 104, 235)  # plot colours (BGR) matching the static graphs
 
 
@@ -188,8 +192,15 @@ def main(argv=None):
                    help="draw how far the crosshair went past the target centre (red; brighter once past the edge)")
     p.add_argument("--target-labels", action="store_true",
                    help="label targets with their number and the time to reach / click them")
+    p.add_argument("--grid", type=float, nargs="?", const=10.0, default=None, metavar="DEG",
+                   help="also draw a world-fixed yaw/pitch grid (spacing in degrees, default 10): it should "
+                        "stick to the walls")
+    p.add_argument("--all", action="store_true", help="everything: same as --overshoot --target-labels --grid")
     p.add_argument("--name", default="annotated.mp4")
     args = p.parse_args(argv)
+    if args.all:
+        args.overshoot = args.target_labels = True
+        args.grid = args.grid or 10.0
 
     summ = json.loads((args.out / "summary.json").read_text())
     global PIVOT
@@ -236,10 +247,17 @@ def main(argv=None):
         legend = [("previous flick", GREY), ("current flick", YELLOW), ("target", GREEN), ("next flick", CYAN),
                   ("velocity x0.1s + 0.3s trail", WHITE)] + ([("overshoot", SOFTRED)] if args.overshoot else [])
     xh = C[:, :, 2]
+    if args.grid:
+        from .overlay import draw_grid, grid_lines
+
+        grid_dirs, grid_yaws = grid_lines(yaw, args.grid)
+        legend.append((f"{args.grid:g} deg world grid", GRID))
     for i in range(n):
         ok, img = cap.read()
         if not ok:
             break
+        if args.grid:  # first, so everything else is drawn over it
+            draw_grid(img, C[i], grid_dirs, grid_yaws, f, PIVOT, color=GRID, font=0.45)
         if shots:
             k = int(np.searchsorted(s_click, i))  # current shot: first one whose click is at/after now
             if k < len(shots) and s_start[k] <= i:

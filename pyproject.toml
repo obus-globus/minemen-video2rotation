@@ -1,6 +1,8 @@
 [project]
 name = "video-rotations"
 version = "0.1.0"
+description = "Camera yaw and pitch per frame from first-person Minecraft footage, with aim-trainer statistics"
+readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "matplotlib>=3.11.2",
