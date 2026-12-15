@@ -12,7 +12,7 @@ The full annotated clip is [`examples/static-clicking-1-annotated.mp4`](examples
 
 Checked against ground truth (a rendered scene with exact angles and a real Minecraft 1.8.9 client
 driven by known mouse counts): differences between angles are good to about 0.01° plus 0.1–0.25 % of
-the angle, the absolute direction to about 0.2°. Details and how to repeat the measurement are in
+the angle, the absolute direction to about 0.3°. Details and how to repeat the measurement are in
 [docs/accuracy.md](docs/accuracy.md).
 
 ## Requirements
@@ -61,6 +61,8 @@ Options worth knowing:
   from the targets' size, assuming one-block cubes, or from `--scene-distance BLOCKS`.
 - `--fov N`: use this vertical FOV instead of fitting it. N is the effective FOV: the setting times
   the FOV effects (Speed II ×1.2, Speed I ×1.1, sprinting ×1.15, flying ×1.1).
+- `--first-pass mosaic`: another way to get the first solution, needed when the player looks straight
+  up or down or turns half round. See [Bounce 180](#bounce-180-looking-straight-up-very-wide-views).
 - `--start S`, `--end S`: only process part of the video.
 - `--mask x0,y0,x1,y1`: ignore a rectangle of the screen (source pixels, repeatable).
 - `--target-hsv h0,h1,s_min,v_min`: colour of the targets in OpenCV HSV. The default fits yellow
@@ -123,9 +125,27 @@ The pipeline works on one run at a time (about half a minute). For a long sessio
      place in the same room; `summary.json` has `fit_cost_vs_reused_run`, and a warning is printed
      when the new video fits the old panorama clearly worse than its own video did.
 
-If the first pass fails on a video (the log ends in a yaw range of hundreds of degrees, seen on very
-wide views such as Quake Pro), use `--first-pass mosaic --fov-guess 110`: instead of chaining
-frame-to-frame steps it fits every frame to a panorama that grows along the video.
+## Bounce 180, looking straight up, very wide views
+
+The default first pass chains frame-to-frame steps and pulls the chain back with the wall edges. That
+fails when the player looks straight up or down or turns half round, as in the trainer's "Bounce
+180", and on very wide views such as Quake Pro (the log then shows a yaw range of hundreds of
+degrees). For those:
+
+```
+uv run vrot bounce.mp4 -o out --first-pass mosaic --fov 87.6 --legacy-camera --scene-distance 8
+```
+
+- `--first-pass mosaic` fits every frame to a panorama that grows along the video, as a free
+  rotation, and works out on the way which way is down. It covers the whole sphere.
+- Give the FOV, with `--fov` or with `--reuse` from a run of the same player in another mode.
+  Fitting it (`--fov auto --fov-guess N`) is only reliable while the camera stays away from straight
+  up and down.
+- `--legacy-camera` cannot take the scene distance from the targets here, because there are no
+  cubes: give it with `--scene-distance` or through `--reuse`.
+
+`vrot-annotate bounce.mp4 out --no-vectors --grid` then draws the grid, the graphs and the
+sensitivity. There are no hit statistics for modes where the target is another player.
 
 ## Examples
 
@@ -180,6 +200,9 @@ The panorama of the room that every frame is measured against (`panorama.png`, b
 5. Targets are found in panorama space, where a static target covers the same pixels for its whole
    life, and are added to the scene model for a last round of fitting.
 
+In a room that is all one colour, as the trainer's rooms are, everything of a clearly different colour
+is left out of all of this: the first-person arm, another player. `--no-colour-mask` keeps it in.
+
 [docs/development.md](docs/development.md) has the module layout, the camera model and the traps;
 [docs/accuracy.md](docs/accuracy.md) has the measurements and the approaches that were tried and dropped.
 
@@ -189,7 +212,10 @@ The panorama of the room that every frame is measured against (`panorama.png`, b
   to sprint) break the model.
 - Scenes without axis-aligned edges need `--no-manhattan`, which skips the levelling; yaw and pitch
   are then relative to the first frame.
-- The camera must not sweep a full circle: yaw range plus horizontal FOV has to stay under 360°.
+- The camera must not turn a full circle. The panorama can cover the whole sphere, but it has a seam
+  opposite the middle of the yaw range, and frames that look across the seam lose that part.
+- Something big that moves in front of the scene (another player close up) is only left out if the
+  room is all one colour and the thing is not. Otherwise it disturbs the frames it is in.
 - The target finder expects targets that keep apart from each other. Targets that touch can be
   merged.
 - `--legacy-camera` treats the scene as being at one distance. In a room where walls and targets

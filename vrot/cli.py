@@ -192,7 +192,8 @@ def main_tracked(args, out, work, keep_dir, ref):
     i0 = int(round(args.start * fps))
     i1 = total if args.end is None else min(total, int(round(args.end * fps)) + 1)
     log(f"decoding {args.video} at full resolution")
-    n, h, w = refine.decode_full(args.video, work, i0, i1, tuple(int(v) for v in args.target_hsv.split(",")))
+    n, h, w = refine.decode_full(args.video, work, i0, i1, tuple(int(v) for v in args.target_hsv.split(",")),
+                                 hue_margin=None if args.no_colour_mask else 12)
     if ref["screen"] is None or ref["screen"].shape != (h, w):
         raise SystemExit("the reused run has no screen mask of this video's size (work/screen_invalid.npy)")
     screen = ref["screen"].copy()
@@ -238,7 +239,8 @@ def main_mosaic(args, out, work, keep_dir, ref):
     i0 = int(round(args.start * fps))
     i1 = total if args.end is None else min(total, int(round(args.end * fps)) + 1)
     log(f"decoding {args.video} at full resolution")
-    n, h, w = refine.decode_full(args.video, work, i0, i1, tuple(int(v) for v in args.target_hsv.split(",")))
+    n, h, w = refine.decode_full(args.video, work, i0, i1, tuple(int(v) for v in args.target_hsv.split(",")),
+                                 hue_margin=None if args.no_colour_mask else 12)
     full = np.load(work / "full_gray.npy", mmap_mode="r")
     small = np.stack([cv2.resize(full[i], (640, int(round(h * 640 / w / 2)) * 2), interpolation=cv2.INTER_AREA)
                       for i in range(0, n, max(1, n // 600))])
@@ -250,13 +252,17 @@ def main_mosaic(args, out, work, keep_dir, ref):
     fov0 = args.fov_guess if auto else float(args.fov)
     use_mh = not args.no_manhattan
     yaw, pitch = refine.bootstrap(work, fov0, log)
+    if auto and np.abs(pitch).max() > np.radians(75):
+        log("WARNING: the camera looks almost straight up or down, where fitting the FOV is not reliable. "
+            "Give it with --fov, or with --reuse from a run of the same player in another mode.")
     np.savetxt(work / "first_pass.csv", np.c_[np.arange(n) + i0, np.degrees(yaw), np.degrees(pitch)], delimiter=",",
                header="frame,yaw_deg,pitch_deg", comments="", fmt=["%d", "%.4f", "%.4f"])
     pivot = (args.scene_distance or "auto") if args.legacy_camera else None
     if ref is not None and ref["pivot_inv_depth"] and not args.scene_distance:
         pivot = refine.PIVOT_OFFSET / ref["pivot_inv_depth"]
     refined = refine.run(work, yaw, pitch, fov0, args.workers, log, targets=not args.no_targets, axes=use_mh,
-                         fov_fixed=None if auto else fov0, pivot=pivot, gain0=None if ref is None else ref["gain"])
+                         fov_fixed=None if auto else fov0, pivot=pivot, gain0=None if ref is None else ref["gain"],
+                         level_first=True)
     tilt = refined["tilt_left"]
     if use_mh:
         refine.shift_yaw(refined, tilt[1] - np.radians(90) * np.round(np.median(refined["yaw"] + tilt[1]) / np.radians(90)))
@@ -297,7 +303,9 @@ def main(argv=None):
     p.add_argument("--first-pass", choices=("chain", "mosaic"), default="chain",
                    help="how the first rough solution is found. chain: frame-to-frame steps pulled straight by the "
                         "wall edges. mosaic: every frame is fitted to a panorama that grows along the video; use it "
-                        "when chain ends in 'camera sweeps the full circle' (seen on very wide views)")
+                        "when the player looks straight up or down or turns half round (Bounce 180), and on very "
+                        "wide views where chain ends in a yaw range of hundreds of degrees. Give --fov with it "
+                        "if the camera passes straight up or down")
     p.add_argument("--no-manhattan", action="store_true",
                    help="scene is not axis-aligned (not Minecraft-like): skip edge-based drift correction; "
                         "yaw/pitch are then relative to the first frame and will drift")
@@ -309,6 +317,9 @@ def main(argv=None):
     p.add_argument("--no-hand-mask", action="store_true",
                    help="first pass: don't ignore low-saturation pixels (Minecraft hand/sleeve/grey UI) and the "
                         "lower right of the screen, where a first-person hand or item is drawn")
+    p.add_argument("--no-colour-mask", action="store_true",
+                   help="in a room that is all one colour, things of another colour (another player, the arm) are "
+                        "left out of the fit; this keeps them in")
     p.add_argument("--no-refine", action="store_true",
                    help="stop after the first solution (frame-to-frame chain + edge fixes); much less accurate")
     p.add_argument("--no-targets", action="store_true", help="refinement: don't look for target-coloured objects")
@@ -426,7 +437,7 @@ def main(argv=None):
 
         log("decoding at full resolution")
         hsv = tuple(int(v) for v in args.target_hsv.split(","))
-        _, fh_, fw_ = refine.decode_full(args.video, work, i0, i1, hsv)
+        _, fh_, fw_ = refine.decode_full(args.video, work, i0, i1, hsv, hue_margin=None if args.no_colour_mask else 12)
         screen = refine.screen_mask(hud_mask(_F.gray), fw_, fh_)
         for x0, y0, x1, y1 in rects:
             screen[y0:y1, x0:x1] = True

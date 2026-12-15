@@ -17,7 +17,7 @@ from .pano import (Cam, Pano, box_inv_depth, downscale, footprint, frame_to_pano
                    view_rays)
 from .solve import cam2world
 
-BIT_LOWSAT, BIT_TARGET = 1, 2
+BIT_LOWSAT, BIT_TARGET, BIT_OTHER = 1, 2, 4
 
 
 class Model:
@@ -149,7 +149,8 @@ def align_frame(pyr, yaw, pitch, cam: Cam, model: Model, levels=(2, 1, 0), max_i
             step = np.hypot(*dl) * cl.fx
             if step > 3.0:  # never jump more than a few pixels of this level at once
                 dl *= 3.0 / step
-            yaw, pitch = yaw + dl[0], pitch + dl[1]
+            # Minecraft clamps pitch at straight up / straight down; past that the picture would be upside down
+            yaw, pitch = yaw + dl[0], float(np.clip(pitch + dl[1], -np.pi / 2, np.pi / 2))
             if step < (0.003 if lv == levels[-1] else 0.03):
                 break
         # shared parameters. Focal length: a larger f magnifies the rendering about the image centre
@@ -170,6 +171,117 @@ def align_frame(pyr, yaw, pitch, cam: Cam, model: Model, levels=(2, 1, 0), max_i
                     cov=s * s * np.linalg.inv(A) * st * st,
                     fterms=(A, b, (Jt.T @ wJg).astype(float), (Jg.T @ wJg).astype(float), (wJg.T @ r).astype(float)))
     return yaw, pitch, info
+
+
+def align_free(pyr, C, cam: Cam, model: Model, levels=(2, 1, 0), max_iter=15, keep=0.3, down=None):
+    """Like align_frame, but for a camera that may turn any way (three degrees of freedom) and for
+    frames whose brightness is not yet corrected.
+
+    C is the camera-to-world rotation matrix; steps are small rotations in the camera's own frame, so
+    there is no direction in which it becomes ill-conditioned. Used where "up" is not known yet.
+    Together with the rotation it fits a smooth brightness factor over the frame (a quadratic in the
+    screen coordinates): Minecraft's vignette darkens the corners by up to half, so the same wall is
+    brighter in the middle of one frame than at the edge of another, and that must not count as misfit.
+    down: the world's down direction if it is known. Minecraft's camera never rolls, so its right-hand
+    side stays perpendicular to it; the fit is then held to that, which leaves two degrees of freedom.
+    Returns C, info (cost, n, fail)."""
+    info = {"cost": np.inf, "n": 0}
+    C = np.asarray(C, float)
+    gain = np.zeros(6)
+    for lv in levels:
+        img, ok = pyr[lv]
+        cl = cam.level(lv)
+        pano, pimg, pvalid, gu, gv = model.lv[lv]
+        Cf = C.astype(np.float32)
+        u, v = pano.uv(*_rays(cl.X, cl.Y, Cf))
+        pv = cv2.remap(pvalid, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        g2 = (cv2.remap(gu, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0) ** 2
+              + cv2.remap(gv, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0) ** 2)
+        cand = ok & (pv > 0.999)
+        if cand.sum() < 100:
+            info["fail"] = True
+            break
+        sel = cand & (g2 >= np.quantile(g2[cand], 1 - keep))
+        X, Y, I = _pack(cl.X[sel]), _pack(cl.Y[sel]), _pack(img[sel]).ravel()
+        live = _pack(np.ones(int(sel.sum()), np.float32)).ravel() > 0
+        res = np.float32(pano.res)
+        one = np.ones_like(X)
+        xs, ys = (X / cl.X.max()).ravel(), (Y / cl.Y.max()).ravel()
+        basis = np.stack([np.ones_like(xs), xs, ys, xs * xs, xs * ys, ys * ys], 1)
+        for it in range(max_iter):
+            Cf = C.astype(np.float32)
+            d = _rays(X, Y, Cf)
+            u, v = pano.uv(*d)
+            P, w0, Gu, Gv = (_sample(a, u, v) for a in (pimg, pvalid, gu, gv))
+            # a small rotation w in the camera frame moves the ray q = (X, Y, 1) by w x q
+            J = []
+            for qx, qy, qz in ((0 * X, -one, Y), (one, 0 * X, -X), (-Y, X, 0 * X)):
+                du, dv = _duv(d, tuple(Cf[i, 0] * qx + Cf[i, 1] * qy + Cf[i, 2] * qz for i in range(3)), res)
+                J.append(Gu * du + Gv * dv)
+            J = np.concatenate([np.stack(J, 1), basis * P[:, None]], 1)
+            r = I - P * (1 + basis @ gain.astype(np.float32))
+            good = live & (w0 > 0.999) & np.isfinite(J).all(1)
+            J[~good] = 0
+            if good.sum() < 30:
+                info["fail"] = True
+                return C, info
+            s = max(sigma_of(r[good]), 1.0)
+            w = good / (1.0 + (r / (2.5 * s)) ** 2)
+            A = ((J * w[:, None]).T @ J).astype(float)
+            b = ((J * w[:, None]).T @ r).astype(float)
+            if not np.isfinite(A).all() or np.trace(A[:3, :3]) <= 0:
+                info["fail"] = True
+                return C, info
+            if down is not None:  # no roll: (camera right) . down = 0, with a weight well above the picture's
+                jr = np.zeros(9)
+                jr[1], jr[2] = -(C[:, 2] @ down), C[:, 1] @ down
+                lam = 30 * np.trace(A[:3, :3]) / 3
+                A += lam * np.outer(jr, jr)
+                b -= lam * jr * (C[:, 0] @ down)
+            A[:3, :3] += np.eye(3) * 1e-9 * np.trace(A[:3, :3])
+            A[3:, 3:] += np.eye(6) * 1e-3 * np.trace(A[3:, 3:])  # keeps the brightness factor near 1 where it is not needed
+            dl = np.linalg.solve(A, b)
+            step = np.linalg.norm(dl[:3]) * cl.fx
+            if step > 3.0:
+                dl *= 3.0 / step
+            C = C @ cv2.Rodrigues(dl[:3])[0]
+            gain = gain + dl[3:]
+            if step < 0.03:
+                break
+        info.update(cost=float(np.mean(np.abs(r[good]))), n=int(good.sum()))
+    return C, info
+
+
+def upright(Cs, apply_to=None):
+    """Yaw and pitch (rad) for camera-to-world matrices given in an arbitrary world frame, for a camera
+    that never rolls: find the direction that is "down" for all of them (the one every camera's right
+    vector is perpendicular to) and measure against it. Yaw 0 is the first camera's heading.
+    apply_to: matrices to return the angles for, if not Cs. Also returns the leftover roll (deg)."""
+    Cs = np.asarray(Cs)
+    out = Cs if apply_to is None else np.asarray(apply_to)
+    right = Cs[:, :, 0]
+    vals, vecs = np.linalg.eigh(right.T @ right)
+    down = vecs[:, 0]
+    if vals[1] < 1e-3 * vals[2]:  # the camera only ever tilted: any axis across "right" fits, take the mean down
+        m = Cs[:, :, 1].mean(0)
+        down = m - (m @ vecs[:, 2]) * vecs[:, 2]
+        down /= np.linalg.norm(down)
+    if down @ Cs[:, :, 1].mean(0) < 0:  # the camera's own down never points up (pitch stays within +-90)
+        down = -down
+    f0 = out[0][:, 2] - (out[0][:, 2] @ down) * down  # heading of the first camera, on the ground plane
+    if np.linalg.norm(f0) < 1e-6:
+        f0 = np.cross(out[0][:, 0], down)
+    f0 /= np.linalg.norm(f0)
+    G = np.stack([np.cross(down, f0), down, f0])  # world -> levelled frame (x right, y down, z forward)
+    fwd = out[:, :, 2] @ G.T
+    rgt = out[:, :, 0] @ G.T
+    # heading from the right-hand vector: it stays well defined when looking straight up or down
+    yaw = np.arctan2(-rgt[:, 2], rgt[:, 0])
+    mid = np.arctan2(np.sin(yaw).mean(), np.cos(yaw).mean())  # keep it within half a turn of its middle
+    yaw = mid + np.mod(yaw - mid + np.pi, 2 * np.pi) - np.pi
+    pitch = np.arcsin(np.clip(fwd[:, 1], -1, 1))
+    roll = np.degrees(np.arcsin(np.clip(rgt[:, 1], -1, 1)))
+    return yaw, pitch, roll
 
 
 def global_update(fterms, fix_f=False, walls="fixed"):
@@ -253,7 +365,7 @@ def _screen():
 def frame_invalid(t: int, use_targets: bool = False) -> np.ndarray:
     """uint8 mask of frame pixels that are not static background."""
     bits = _G["bits"][t]
-    bad = cv2.dilate(bits & BIT_LOWSAT, _G["k9"]) | _screen()
+    bad = cv2.dilate(bits & (BIT_LOWSAT | BIT_OTHER), _G["k9"]) | _screen()
     if not use_targets:
         bad = bad | cv2.dilate((bits & BIT_TARGET), _G["k9"])
     return (bad > 0).astype(np.uint8)
@@ -660,10 +772,15 @@ class Solver:
         tl = self.build_layers(pano, cand)
         if not tl:
             return 0.0
-        dist = [np.sqrt(np.abs(t.dir).sum() / (np.pi * t.radius**2)) for t in tl]
-        self.log(f"  {len(tl)} targets, distance median {np.median(dist):.2f} blocks "
-                 f"(quartiles {np.percentile(dist, 25):.2f} to {np.percentile(dist, 75):.2f})")
-        return float(PIVOT_OFFSET / np.median(dist))
+        dist = np.array([np.sqrt(np.abs(t.dir).sum() / (np.pi * t.radius**2)) for t in tl])
+        # the median over the frames the targets were seen in, not over the targets: a few glimpses of
+        # part of a target at the edge of the view must not outvote targets that were there all along
+        life = np.array([max(1, t.end - t.start) for t in tl], float)
+        order = np.argsort(dist)
+        share = (np.cumsum(life[order]) - life[order] / 2) / life.sum()
+        q25, med, q75 = np.interp([0.25, 0.5, 0.75], share, dist[order])
+        self.log(f"  {len(tl)} targets, distance median {med:.2f} blocks (quartiles {q25:.2f} to {q75:.2f})")
+        return float(PIVOT_OFFSET / med)
 
     def _hud_leak(self, t, pano) -> bool:
         """Target-coloured HUD text that escapes the screen mask looks like a target while the camera
@@ -906,17 +1023,21 @@ def _layer_task(args):
     return acc
 
 
-def _fit_cost(img, ok, cam: Cam, model_lv, yaw, pitch, rho):
-    """Mean absolute difference between a frame and the model seen from (yaw, pitch); inf if they
-    hardly overlap."""
+def _cost_at(img, ok, cam: Cam, model_lv, C, rho=None):
+    """Mean absolute difference between a frame and the model seen with the camera-to-world rotation C;
+    inf if they hardly overlap."""
     pano, pimg, pvalid = model_lv[:3]
-    u, v = frame_to_pano_maps(cam, cam2world(np.array(yaw), np.array(pitch)), pano, rho)
+    u, v = frame_to_pano_maps(cam, C, pano, rho)
     P = cv2.remap(pimg, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     pv = cv2.remap(pvalid, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     good = ok & (pv > 0.999)
     if good.sum() < 0.4 * ok.sum() or good.sum() < 100:
         return np.inf
     return float(np.mean(np.abs(img[good] - P[good])))
+
+
+def _fit_cost(img, ok, cam: Cam, model_lv, yaw, pitch, rho):
+    return _cost_at(img, ok, cam, model_lv, cam2world(np.array(yaw), np.array(pitch)), rho)
 
 
 def locate(pyr, cam: Cam, model: Model, levels, grid, rho=None):
@@ -966,14 +1087,40 @@ def checker(h, w, block):
     return ((yy // block + xx // block) % 2).astype(bool)
 
 
-def decode_full(video, work, i0: int, i1: int, target_hsv=(12, 35, 120, 80), lowsat: int = 50):
-    """Full-resolution grayscale frames [i0, i1) plus per-pixel class bits, as memmaps in work."""
+def scene_hue(video, i0: int, i1: int, lowsat: int = 50, samples: int = 40):
+    """The hue (OpenCV, 0-179) of a room that is all one colour, or None if the scene has several.
+    Looked up in a few frames spread over [i0, i1): the peak of the hue histogram of the coloured
+    pixels, accepted if at least 85 % of them are within 10 of it."""
+    cap = cv2.VideoCapture(str(video))
+    hist = np.zeros(180)
+    for t in np.unique(np.linspace(i0, max(i0, i1 - 2), samples).astype(int)):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(t))
+        ok, fr = cap.read()
+        if ok:
+            hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+            hist += np.bincount(hsv[..., 0][(hsv[..., 1] >= lowsat) & (hsv[..., 2] >= 50)], minlength=180)
+    if hist.sum() == 0:
+        return None
+    peak = int(np.argmax(np.convolve(np.r_[hist[-2:], hist, hist[:2]], np.ones(5), "valid")))
+    dist = np.abs((np.arange(180) - peak + 90) % 180 - 90)
+    return peak if hist[dist <= 10].sum() >= 0.85 * hist.sum() else None
+
+
+def decode_full(video, work, i0: int, i1: int, target_hsv=(12, 35, 120, 80), lowsat: int = 50, hue_margin: int = 12):
+    """Full-resolution grayscale frames [i0, i1) plus per-pixel class bits, as memmaps in work.
+
+    Bits: low saturation (HUD text, white flashes), target colour, and "other": in a room that is all
+    one colour (scene_hue), coloured pixels more than hue_margin away from its hue, which are things in
+    front of the room such as another player or the first-person arm (hue_margin None: never set).
+    Returns n, h, w."""
+    hue0 = None if hue_margin is None else scene_hue(video, i0, i1, lowsat)
     cap = cv2.VideoCapture(str(video))
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     n = i1 - i0
     gray = np.lib.format.open_memmap(work / "full_gray.npy", "w+", np.uint8, (n, h, w))
     bits = np.lib.format.open_memmap(work / "full_bits.npy", "w+", np.uint8, (n, h, w))
     h0, h1, s0, v0 = target_hsv
+    k9 = np.ones((9, 9), np.uint8)
     for i in range(i1):
         ok, fr = cap.read()
         if not ok:
@@ -983,7 +1130,14 @@ def decode_full(video, work, i0: int, i1: int, target_hsv=(12, 35, 120, 80), low
         hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
         hh, ss, vv = hsv[..., 0], hsv[..., 1], hsv[..., 2]
         gray[i - i0] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
-        bits[i - i0] = ((ss < lowsat) * BIT_LOWSAT) | (((hh >= h0) & (hh <= h1) & (ss >= s0) & (vv >= v0)) * BIT_TARGET)
+        target = (hh >= h0) & (hh <= h1) & (ss >= s0) & (vv >= v0)
+        b = ((ss < lowsat) * BIT_LOWSAT) | (target * BIT_TARGET)
+        if hue0 is not None:
+            off = np.abs((hh.astype(np.int16) - hue0 + 90) % 180 - 90) > hue_margin
+            # not next to target colour: the blend from a target into the wall passes through other hues
+            near_target = cv2.dilate(target.astype(np.uint8), k9) > 0
+            b |= (off & ~near_target & (ss >= lowsat) & (vv >= 50)) * BIT_OTHER
+        bits[i - i0] = b
     gray.flush()
     bits.flush()
     return n, h, w
@@ -1002,7 +1156,7 @@ PIVOT_OFFSET = 0.1  # blocks: Minecraft before 1.14 renders first person from th
 
 
 def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov_fixed=None, pivot=None,
-        gain0=None):
+        gain0=None, level_first=False):
     """Full refinement. yaw, pitch (rad) and fov0 (deg) come from the first solution; work holds
     full_gray.npy, full_bits.npy and screen_invalid.npy.
 
@@ -1012,7 +1166,10 @@ def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov
     pivot: None for a camera that turns about its own centre. For Minecraft before 1.14 (camera 0.1
     blocks behind the pivot): the distance of the scene in blocks, or "auto" to take it from the size of
     the targets, assuming they are one-block cubes.
-    gain0: a gain map from an earlier run of the same setup, as the starting point. Returns a dict."""
+    gain0: a gain map from an earlier run of the same setup, as the starting point.
+    level_first: with axes, also level right after the coarse alignment. For a first solution whose
+    vertical axis may be off by a degree (bootstrap): yaw and pitch cannot describe a view straight up
+    or down about a tilted axis. Returns a dict."""
     from multiprocessing import get_context
 
     with get_context("spawn").Pool(workers, _init, (str(work),)) as pool:
@@ -1028,6 +1185,9 @@ def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov
             S.round(lc, (lc + 2, lc + 1, lc), frames=sub)
             S.round(lc, (lc + 1, lc), frames=sub)
             S.update_gain(sub)
+        if axes and level_first:
+            S.level_axes()
+            S.round(lc, (lc + 1, lc), frames=sub)
 
         costs = {}
         if fov_fixed is not None:
@@ -1262,16 +1422,31 @@ def run_tracked(work, ref, workers, log=print, targets=True):
                 "fov_scan": [], "fit_vs_reference": ratio}
 
 
-def bootstrap(work, fov_guess, log=print, zone=(0.55, 0.45)):
+def _angle(A, B):
+    """Angle (rad) of the rotation between two rotation matrices."""
+    return float(np.arccos(np.clip((np.trace(A.T @ B) - 1) / 2, -1, 1)))
+
+
+def bootstrap(work, fov_guess, log=print, zone=(0.55, 0.45), diag=None):
     """First solution without chaining: build a low-resolution panorama while going through the video
     and fit every new frame to what is there so far, starting from the frame before.
 
     Frame-to-frame steps add up their errors and need the wall edges to be pulled back, which can slip
     by 90 degrees (it does on very wide views). Fitting to a growing panorama has nothing to add up.
-    The first frame defines yaw 0; its pitch comes from the vanishing points of the edges if they can be
-    read, else 0. zone: the lower right part of the screen (from these fractions on) is ignored, where a
+    The frames are fitted as rotations in the first frame's own coordinates (align_free), because which
+    way is up is not known at the start, and yaw and pitch about an axis that is a little off cannot
+    follow a camera that passes straight up or down. "Down" is the one direction that every frame's
+    right-hand side is perpendicular to (Minecraft's camera never rolls); it is found on the way and
+    gives yaw and pitch at the end (see upright).
+
+    Each frame is fitted from where the frame before was and from where the motion was heading. If
+    that fits worse than usual (a fast flick, a smeared picture), a grid of directions around the last
+    one and the places the camera has been before are tried too. A frame that fits nowhere is left out
+    of the panorama, and tried again at the end against the whole panorama, from the fitted frames on
+    either side.
+    zone: the lower right part of the screen (from these fractions on) is ignored, where a
     first-person arm is drawn. Returns yaw, pitch (rad)."""
-    from . import manhattan as mh
+    from scipy.spatial.transform import Rotation, Slerp
 
     _init(str(work))
     n, h, w = _G["gray"].shape
@@ -1279,7 +1454,7 @@ def bootstrap(work, fov_guess, log=print, zone=(0.55, 0.45)):
     lc = max(1, int(round(np.log2(w / 320))))
     cam = Cam(w, h, f, f).level(lc)
     res = 1.2 * cam.fx
-    pano = Pano(-np.pi, -np.pi / 2, res, int(np.ceil(2 * np.pi * res)), int(np.ceil(np.pi * res)) + 1)
+    pano = Pano(-np.pi, -np.pi / 2, res, int(np.floor(2 * np.pi * res)), int(np.ceil(np.pi * res)) + 1)
     dirs = pano.dirs()
     S = np.zeros((pano.h, pano.w), np.float32)
     Wt = np.zeros((pano.h, pano.w), np.float32)
@@ -1292,43 +1467,136 @@ def bootstrap(work, fov_guess, log=print, zone=(0.55, 0.45)):
         bad = np.maximum(frame_invalid(t).astype(np.float32), arm)
         return {lv - lc: (downscale(g, lv), downscale(1 - bad, lv) > 0.999) for lv in levels}, downscale(bad, lc)
 
-    # pitch of the first frames from the room's edges (the yaw of frame 0 is the reference anyway)
-    pitch0 = []
-    c1 = Cam(w, h, f, f).level(int(round(np.log2(w / 640))))
-    for t in range(0, min(n, 60), 6):
-        g = downscale(np.asarray(_G["gray"][t]), int(round(np.log2(w / 640))))
-        okm = downscale(1 - np.maximum(frame_invalid(t).astype(np.float32), arm), int(round(np.log2(w / 640)))) > 0.999
-        fit = mh.orient(mh.segments(g, okm), c1.fx, (c1.w - 1) / 2, (c1.h - 1) / 2)
-        if fit is not None and fit[2] >= 0.5:
-            pitch0.append(fit[1])
-    y, p = 0.0, float(np.median(pitch0)) if len(pitch0) >= 3 else 0.0
-    yaw, pitch = np.zeros(n), np.zeros(n)
-    recent, lost = [], 0
+    # Frames go into the panorama with a weight that is 1 in the middle of the screen and falls to 0
+    # at 85 % of the way to the edges: the vignette darkens the outer part, and the outline of every
+    # frame would otherwise be left in the panorama as an edge that later frames lock on to.
+    centre = np.clip(1 - ((cam.X / cam.X.max()) ** 2 + (cam.Y / cam.Y.max()) ** 2) / 0.85**2, 0, 1).astype(np.float32)
+
+    def model_now():
+        valid = Wt >= 0.5
+        return Model(pano, np.where(valid, S / np.maximum(Wt, 0.5), 0), valid, (2, 1, 0))
+
+    def fit(pyr, model, starts):
+        best = None
+        for C0 in starts:
+            C1, info = align_free(pyr, C0, cam, model, (2, 1, 0), down=down)
+            if not info.get("fail") and (best is None or info["cost"] < best[1]):
+                best = (C1, info["cost"])
+        return best or (starts[0], np.inf)
+
+    Cs = np.zeros((n, 3, 3))
+    cost = np.full(n, np.nan)
+    fitted = np.zeros(n, bool)
+    keys = []  # where the camera has been: one pose per 10 degrees
+    # search grid around the last place (pitch, yaw offsets in degrees): fine nearby, coarse further out
+    offs = {(a, b) for a in range(-16, 17, 4) for b in range(-16, 17, 4)} | {(a, b) for a in range(-30, 31, 10) for b in range(-40, 41, 10)}
+    around = [cv2.Rodrigues(np.radians([a, b, 0.0]))[0] for a, b in sorted(offs) if a or b]
+    C, moving, how = np.eye(3), None, 0
+    recent, still = [], []  # fit costs of the frames so far in which the camera moved / stood still
+    tent, streak = None, 0  # best guess for the last frame if it did not fit; how many such frames in a row agree
+    # Which way is down is found on the way: it is the direction that the right-hand side of every
+    # frame so far is perpendicular to, known once the camera has turned sideways by some 15 degrees.
+    # From then on the frames are held to it. Without that, each part of the panorama keeps the small
+    # roll error of the frame that first saw it, and the errors add up as the panorama grows.
+    down, down_from, rights = None, None, np.zeros((3, 3))
     for t in range(n):
         pyr, bad = frame(t)
-        good = True
+        ok = True
         if t > 0:
-            valid = (Wt >= 1)
-            model = Model(pano, np.where(valid, S / np.maximum(Wt, 1), 0), valid, (2, 1, 0))
-            y2, p2, info = align_frame(pyr, y, p, cam, model, (2, 1, 0), stride0=1)
-            fits = lambda i: np.isfinite(i["cost"]) and not i.get("fail") and (
-                len(recent) < 10 or i["cost"] < 3 * np.median(recent))
-            good = fits(info)
-            if not good:  # lost (a flick too fast to follow): search around the last direction
-                grid = [(y + dy, p + dp) for dy in np.radians(np.arange(-64, 65, 8.0))
-                        for dp in np.radians(np.arange(-24, 25, 8.0))]
-                y2, p2, info = locate(pyr, cam, model, (2, 1, 0), grid)
-                good = fits(info)
-            if good:
-                y, p = y2, p2
-                recent = (recent + [info["cost"]])[-60:]
-            else:
-                lost += 1
-        yaw[t], pitch[t] = y, p
-        if good:  # only frames that fit go into the panorama
-            (u0, v0, u1, v1), val, ok = splat(pyr[0][0], bad, cam2world(np.array(y), np.array(p)), cam, pano, dirs)
-            S[v0:v1, u0:u1] += np.where(ok, val, 0)
-            Wt[v0:v1, u0:u1] += ok
+            model = model_now()
+            # What a good fit costs is learned from frames in which the camera moved: a still camera
+            # repeats the same picture, which fits several times better than anything will later.
+            limit = 2.5 * np.median(recent[-60:]) if len(recent) >= 10 else np.inf
+            usual = 1.3 * np.median(recent[-15:] if len(recent) >= 5 else still + recent) if recent or still else np.inf
+            # From the last place; if that fits worse than usual, from where the motion was heading. A
+            # repeating texture (rows of blocks) has a wrong fit one block over that costs more than the
+            # right one, so "worse than usual" is the cue to look further, not only "does not fit".
+            C1, c1 = fit(pyr, model, [C] if tent is None else [C, tent[0]])
+            how = 0
+            if c1 > usual and moving is not None:
+                C2, c2 = fit(pyr, model, [C @ moving])
+                if c2 < c1:
+                    C1, c1 = C2, c2
+            if c1 > usual:  # still worse than usual: directions around the last place, then the places seen before
+                img, okm = pyr[2]
+                cl = cam.level(2)
+                for k, places in ((1, [C @ R for R in around]), (2, keys)):
+                    near = sorted((_cost_at(img, okm, cl, model.lv[2], K), i) for i, K in enumerate(places))[:4]
+                    C2, c2 = fit(pyr, model, [places[i] for c, i in near if np.isfinite(c)] or [C])
+                    if c2 < c1:
+                        C1, c1, how = C2, c2, k
+                    if c1 <= usual:
+                        break
+            ok = bool(np.isfinite(c1) and c1 <= limit)
+            if not ok and np.isfinite(c1):
+                # Five frames in a row that fit about equally, each next to the one before: that is the
+                # camera, seen in a way that costs more than before (a darker part of the room, say).
+                streak = streak + 1 if tent is not None and _angle(tent[0], C1) < np.radians(8) and c1 < 1.3 * tent[1] else 1
+                tent = (C1, c1)
+                if streak >= 5:
+                    ok = True
+                    fitted[t - streak + 1:t] = True
+            cost[t] = c1
+            if ok:
+                moved = _angle(C, C1) > np.radians(0.3)
+                moving = C.T @ C1 if fitted[t - 1] and moved else None
+                (recent if moved else still).append(c1)
+                C, tent, streak = C1, None, 0
+            if diag is not None:
+                diag.append((t, c1, how, ok))
+        Cs[t], fitted[t] = (C, True) if ok else (tent[0] if tent else C, False)
+        if ok:  # only frames that fit go into the panorama
+            u0, v0, u1, v1 = box = footprint(cam, C, pano)
+            x, y = pano_to_frame_maps(dirs, box, C, cam)
+            val = cv2.remap(pyr[0][0], x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            wt = cv2.remap(centre * (1 - bad), x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            wt[cv2.remap(bad, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1) > 0.01] = 0
+            wt[Wt[v0:v1, u0:u1] >= 40] = 0  # seen often enough: leave it, so that later slips cannot wear it down
+            S[v0:v1, u0:u1] += wt * val
+            Wt[v0:v1, u0:u1] += wt
+            if all(_angle(K, C) > np.radians(10) for K in keys):
+                keys.append(C.copy())
+            if down is None:
+                rights += np.outer(C[:, 0], C[:, 0])
+                vals, vecs = np.linalg.eigh(rights)
+                if t >= 30 and vals[1] > 0.02 * vals[2]:
+                    down = vecs[:, 0] * np.sign(vecs[1, 0] or 1.0)  # the first frame's own down is at most 90 degrees off
+                    down_from = t
+    lost = int((~fitted).sum())
+    if lost:  # second chance against the whole panorama, from the fitted frames on either side
+        model = model_now()
+        limit = 2.5 * np.nanmedian(cost[fitted])
+        idx = np.flatnonzero(~fitted)
+        for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+            for order, start in ((run, run[0] - 1), (run[::-1], run[-1] + 1)):
+                if not 0 <= start < n:
+                    continue
+                C = Cs[start]
+                for t in order:
+                    if fitted[t]:
+                        C = Cs[t]
+                        continue
+                    C1, c1 = fit(frame(t)[0], model, [C])
+                    if c1 > limit:
+                        break
+                    C = Cs[t] = C1
+                    cost[t], fitted[t] = c1, True
+        left = np.flatnonzero(~fitted)
+        if len(left) and fitted.sum() >= 2:  # still nothing: bridge between the neighbours
+            good = np.flatnonzero(fitted)
+            sl = Slerp(good, Rotation.from_matrix(Cs[good]))
+            Cs[left] = sl(np.clip(left, good[0], good[-1])).as_matrix()
+    yaw, pitch, roll = upright(Cs[fitted] if fitted.sum() >= 2 else Cs, Cs)
+    # Minecraft's camera never rolls, so a frame that came out rolled was fitted wrongly: bridge it too
+    rolled = fitted & (np.abs(roll) > 1.5 + 3 * np.median(np.abs(roll)))
+    if rolled.any() and (fitted & ~rolled).sum() >= 2:
+        keep = np.flatnonzero(fitted & ~rolled)
+        yaw[rolled], pitch[rolled] = (np.interp(np.flatnonzero(rolled), keep, a[keep]) for a in (yaw, pitch))
     log(f"first pass (growing panorama, fov {fov_guess:g}): yaw {np.degrees(yaw.min()):.0f} to {np.degrees(yaw.max()):.0f}, "
-        f"pitch {np.degrees(pitch.min()):.0f} to {np.degrees(pitch.max()):.0f} deg; {lost} of {n} frames did not fit")
+        f"pitch {np.degrees(pitch.min()):.0f} to {np.degrees(pitch.max()):.0f} deg; {lost} of {n} frames did not fit "
+        f"at first, {int((~fitted).sum())} at all, {int(rolled.sum())} came out rolled; "
+        + ("the camera never turned sideways enough to tell which way is down" if down is None else
+           f"down known from frame {down_from} on"))
+    if diag is not None:
+        diag.append((Cs, cost, fitted, roll))
     return yaw, pitch
