@@ -124,13 +124,20 @@ def main(argv=None):
                    help="h0,h1,s_min,v_min (OpenCV HSV) of aim-trainer targets, used by the refinement and vrot-stats")
     p.add_argument("--overlay", action="store_true", help="also render overlay.mp4 (world grid drawn on the video)")
     p.add_argument("--keep-work", action="store_true", help="keep the decoded-frame memmaps in OUTDIR/work")
+    p.add_argument("--scratch", type=Path, default=None,
+                   help="directory for the big temporary frame files (about 2.5 MB per frame at 720p) instead of "
+                        "OUTDIR/work, e.g. /dev/shm when the disk is tight; what is worth keeping is copied back")
     p.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     p.add_argument("--title", default=None)
     args = p.parse_args(argv)
 
     out = args.out or Path(f"{args.video.stem}_rotations")
-    work = out / "work"
-    work.mkdir(parents=True, exist_ok=True)
+    keep_dir = out / "work"
+    keep_dir.mkdir(parents=True, exist_ok=True)
+    work = keep_dir
+    if args.scratch is not None:
+        work = args.scratch / f"vrot_{os.getpid()}"
+        work.mkdir(parents=True, exist_ok=True)
     rects = [tuple(int(v) for v in r.split(",")) for r in args.mask]
 
     global _F
@@ -244,11 +251,11 @@ def main(argv=None):
     with open(out / "rotations.csv", "w", newline="") as fh:
         wr = csv.writer(fh)
         wr.writerow(["frame", "time_s", "yaw_deg", "pitch_deg", "yaw_speed_dps", "pitch_speed_dps"]
-                    + ([] if sd is None else ["yaw_sd_deg", "pitch_sd_deg"]))
+                    + ([] if sd is None else ["yaw_sd_deg", "pitch_sd_deg", "fit_cost"]))
         ys, ps = np.gradient(yaw_d, t), np.gradient(pitch_d, t)
         for i in range(n):
             wr.writerow([i + i0, f"{t[i]:.4f}", f"{yaw_d[i]:.4f}", f"{pitch_d[i]:.4f}", f"{ys[i]:.2f}", f"{ps[i]:.2f}"]
-                        + ([] if sd is None else [f"{sd[i, 0]:.4f}", f"{sd[i, 1]:.4f}"]))
+                        + ([] if sd is None else [f"{sd[i, 0]:.4f}", f"{sd[i, 1]:.4f}", f"{refined['cost'][i]:.2f}"]))
     fix_resid = None
     if fixes is not None and len(fixes):
         ft = fixes[:, 0].astype(int)
@@ -274,6 +281,9 @@ def main(argv=None):
             "first_pass": first,
             "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
             "targets": len(refined["targets"]),
+            "poor_fit_frames": int(np.sum(refined["cost"] > 3 * np.nanmedian(refined["cost"]))),
+            "poor_fit_note": "frames whose fit_cost is over 3x the median: usually the middle of a very fast "
+                             "flick, where the picture is smeared; their angles are less certain",
             "camera_model": ("turning about its own centre" if refined["pivot_inv_depth"] is None else
                              "Minecraft before 1.14: centre 0.1 blocks behind the pivot"),
             "pivot_inv_depth": refined["pivot_inv_depth"],
@@ -311,6 +321,15 @@ def main(argv=None):
 
         render(args.video, out, step=10.0)
         log("wrote", out / "overlay.mp4")
+    if work != keep_dir:
+        import shutil
+
+        for name in ("first_pass.csv", "refine.npz", "static_mask.png", "screen_invalid.npy", "solution.npz"):
+            if (work / name).exists():
+                shutil.copy(work / name, keep_dir / name)
+        if not args.keep_work:
+            shutil.rmtree(work, ignore_errors=True)
+            return
     if not args.keep_work:
         for g in work.glob("gain_*.npy"):
             g.unlink()

@@ -1,10 +1,13 @@
 """Refine per-frame yaw/pitch by aligning every frame to a panorama of the static scene.
 
-The first solution (chained frame-to-frame rotations + edge fixes) is good to a fraction of a degree.
-With it, all frames are merged into one panorama of the static background; each frame is then aligned
-to that panorama with only its own yaw and pitch free (Gauss-Newton on intensities, full resolution).
-Rebuilding the panorama from the better rotations and repeating converges in a few rounds. Each frame
-is measured against the same world model, so there is no drift and no smoothing between frames.
+The first solution (chained frame-to-frame rotations + edge fixes) is good to a degree or so, worse
+in fast flicks. With it, all frames are merged into one panorama of the static background; each frame
+is then aligned to that panorama with only its own yaw and pitch free (Gauss-Newton on intensities,
+full resolution). Rebuilding the panorama from the better rotations and repeating converges in a few
+rounds. Each frame is measured against the same world model, so there is no drift and no smoothing
+between frames. Along the way it estimates what all frames share: a screen-fixed gain map (vignette),
+the focal length, the tilt of the world axes, and optionally the scene distance of a camera that
+turns about a point in front of its centre (run() has the order of the steps).
 """
 
 import cv2
@@ -370,7 +373,7 @@ def _composite(base: Model, layers, alive, levels):
 def _align_task(args):
     """Models are stored at pyramid level `base`; frame level lv uses model level lv - base.
     With layers_path (base must be 0), targets are part of the model instead of being masked out."""
-    ts, yaw, pitch, f, model_path, gain_path, levels, base, layers_path, split, centre, rho = args
+    ts, yaw, pitch, f, model_path, gain_path, levels, base, layers_path, split, centre, rho, chain = args
     mlv = tuple(lv - base for lv in levels)
     layers = _layers(layers_path)
     model = _model(model_path, mlv if layers is None else (0,))
@@ -385,7 +388,8 @@ def _align_task(args):
             alive = tuple(k for k, tg in enumerate(layers) if tg.start <= t < tg.end)
             m = _cached("composite", (model_path, layers_path, alive, mlv),
                         lambda _: _composite(model, layers, alive, mlv))
-        y, p, info = align_frame(pyr, yaw[i], pitch[i], cam, m, mlv, centre=centre, rho=rho)
+        y0, p0 = (yaw[i], pitch[i]) if not chain or i == 0 else (out[-1][1], out[-1][2])
+        y, p, info = align_frame(pyr, y0, p0, cam, m, mlv, centre=centre, rho=rho)
         extra = None
         if split:  # two more fits on complementary checkerboard halves, for a precision estimate
             ck = _cached("checker", (cam.h, cam.w, split), lambda k: checker(*k))
@@ -397,12 +401,16 @@ def _align_task(args):
 
 
 def align_all(pool, yaw, pitch, f, model_path, gain_path, levels, base=0, frames=None, chunk=24,
-              layers_path=None, split=0, centre=(0.0, 0.0), rho=None):
+              layers_path=None, split=0, centre=(0.0, 0.0), rho=None, chains=None):
     """Align frames to the model. Returns yaw, pitch, cost, n, cov, {frame: shared-parameter terms},
     split-half differences."""
     ts = np.arange(len(yaw)) if frames is None else np.asarray(frames)
+    lp = None if layers_path is None else str(layers_path)
+    if chains is not None:  # each chain: frames in the order to fit them, each starting from the one before
+        return pool.map(_align_task, [(np.asarray(c), np.full(len(c), y0), np.full(len(c), p0), f, str(model_path),
+                                       gain_path, levels, base, lp, 0, centre, rho, True) for c, y0, p0 in chains])
     jobs = [(ts[s:s + chunk], yaw[ts[s:s + chunk]], pitch[ts[s:s + chunk]], f, str(model_path), gain_path, levels,
-             base, None if layers_path is None else str(layers_path), split, centre, rho)
+             base, lp, split, centre, rho, False)
             for s in range(0, len(ts), chunk)]
     y, p = yaw.copy(), pitch.copy()
     cost = np.full(len(yaw), np.nan)
@@ -682,6 +690,49 @@ class Solver:
                  f"cost {np.nanmedian(cost):.3f}")
         self.yaw, self.pitch, self.cost, self.cov, self.half = y, p, cost, cov, half
 
+    def repair(self, layered=False, factor=3.0):
+        """Refit frames that fit the model badly, starting from their neighbours' solutions.
+
+        A frame that starts too far off (a fast flick in the first pass) can settle on the wrong edge and
+        stay there through every round. Such frames stand out by their cost. Each stretch of them is
+        refitted twice, walking in from the good frame after it and from the good frame before it, and a
+        frame takes the new answer if it fits clearly better. Needs the model of the last round on disk."""
+        cost = np.where(np.isfinite(self.cost), self.cost, np.inf)
+        bad = cost > factor * np.nanmedian(self.cost)
+        idx = np.flatnonzero(bad)
+        if not len(idx):
+            return 0
+        chains = []
+        for run in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1):
+            a, b = int(run[0]), int(run[-1])
+            if b + 1 < self.n:
+                chains.append((np.arange(b, a - 1, -1), self.yaw[b + 1], self.pitch[b + 1]))
+            if a > 0:
+                chains.append((np.arange(a, b + 1), self.yaw[a - 1], self.pitch[a - 1]))
+        lv = self.B_lv
+        res = align_all(self.pool, self.yaw, self.pitch, self.f, self.model_path, self.gain_path,
+                        (lv,) if layered else (lv + 3, lv + 2, lv + 1, lv), base=lv,
+                        layers_path=self.layers_path if layered else None, rho=self.rho, chains=chains)
+        fixed = 0
+        for out in res:
+            for t, y, p, c, k, cv_, ft, _ in out:
+                if c < 0.8 * self.cost[t]:
+                    fixed += self.cost[t] > factor * np.nanmedian(self.cost)
+                    self.yaw[t], self.pitch[t], self.cost[t], self.cov[t] = y, p, c, cv_
+        self.log(f"  repair: {len(idx)} poorly fitting frames refitted from their neighbours, {int(fixed)} improved")
+        return int(fixed)
+
+    def repair_all(self, max_passes=4):
+        """repair() until nothing improves any more (frames fixed in one pass are the good neighbours
+        of the next). Returns the number of frames improved."""
+        total = 0
+        for _ in range(max_passes):
+            k = self.repair()
+            total += k
+            if not k:
+                break
+        return total
+
     def level_axes(self):
         """Rotate the trajectory onto the room's axes (see axis_tilt); the background is rebuilt by the
         next round. Needs a current background."""
@@ -924,6 +975,8 @@ def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov
         # resolution, on a subset of frames to keep it affordable
         S.fit_globals(0, max_rounds=6, frames=np.arange(0, n, max(1, n // 600)))
         S.round(0, (1, 0))
+        if S.repair_all():
+            S.round(0, (1, 0))
         S.round(0, (0,), split=0 if targets else 64)
         tlist, tpano = [], None
         if targets:
@@ -935,10 +988,14 @@ def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov
             if tlist:
                 S.round_layered((0,))
                 S.background(0)
+                S.repair_all()
                 tpano, cand = S.find_targets(lv=lc)
                 tlist = S.build_layers(tpano, cand)
                 S.round_layered((0,), split=64)
                 S.background(0)
+                if S.repair_all():  # refitted against the background alone: once more with the targets
+                    S.round_layered((0,), split=64)
+                    S.background(0)
                 tlist = S.build_layers(tpano, cand)
                 log(f"  {len(tlist)} targets")
             else:
