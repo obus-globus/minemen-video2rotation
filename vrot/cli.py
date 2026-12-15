@@ -75,6 +75,13 @@ def run_consecutive(pool, n, f0, prior, chunk=60):
     return rv, cost, ov
 
 
+def _video_size(path):
+    import cv2
+
+    cap = cv2.VideoCapture(str(path))
+    return int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+
 def f_of(fov, h):
     return h / 2 / np.tan(np.radians(fov / 2))
 
@@ -82,9 +89,9 @@ def f_of(fov, h):
 def anchored(segs, rv, f, h, w):
     """Chain + room-aligned offset: initial absolute trajectory, or None if the scene has no usable edges."""
     yr, pr = solve.yaw_pitch_from_C(solve.chain(rv))
-    oy, op = mh.offset_path(segs, yr, pr, f, w / 2, h / 2)
+    oy, op = mh.offset_path(segs, yr, pr, f, (w - 1) / 2, (h - 1) / 2)
     y0, p0 = yr + oy, pr + op
-    fixes = mh.fixes_along(segs, y0, p0, f, w / 2, h / 2)
+    fixes = mh.fixes_along(segs, y0, p0, f, (w - 1) / 2, (h - 1) / 2)
     return y0, p0, fixes
 
 
@@ -102,7 +109,19 @@ def main(argv=None):
     p.add_argument("--mask", action="append", default=[], metavar="x0,y0,x1,y1",
                    help="extra rectangle to ignore, in source pixels (repeatable)")
     p.add_argument("--no-hand-mask", action="store_true",
-                   help="don't ignore low-saturation pixels (Minecraft hand/sleeve/grey UI)")
+                   help="first pass: don't ignore low-saturation pixels (Minecraft hand/sleeve/grey UI) and the "
+                        "lower right of the screen, where a first-person hand or item is drawn")
+    p.add_argument("--no-refine", action="store_true",
+                   help="stop after the first solution (frame-to-frame chain + edge fixes); much less accurate")
+    p.add_argument("--no-targets", action="store_true", help="refinement: don't look for target-coloured objects")
+    p.add_argument("--legacy-camera", action="store_true",
+                   help="Minecraft before 1.14 (e.g. 1.8 PvP clients): the camera sits 0.1 blocks behind the point it "
+                        "turns about. Needs the distance of the scene: taken from the targets' size (one-block cubes) "
+                        "or from --scene-distance")
+    p.add_argument("--scene-distance", type=float, default=None, metavar="BLOCKS",
+                   help="with --legacy-camera: typical distance from the player to what is on screen, in blocks")
+    p.add_argument("--target-hsv", default="12,35,120,80",
+                   help="h0,h1,s_min,v_min (OpenCV HSV) of aim-trainer targets, used by the refinement and vrot-stats")
     p.add_argument("--overlay", action="store_true", help="also render overlay.mp4 (world grid drawn on the video)")
     p.add_argument("--keep-work", action="store_true", help="keep the decoded-frame memmaps in OUTDIR/work")
     p.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
@@ -116,7 +135,9 @@ def main(argv=None):
 
     global _F
     log(f"decoding {args.video}")
-    _F = decode(args.video, args.width, work, not args.no_hand_mask, rects)
+    cap_size = _video_size(args.video)
+    hand = [] if args.no_hand_mask else [(int(0.55 * cap_size[0]), int(0.45 * cap_size[1]), cap_size[0], cap_size[1])]
+    _F = decode(args.video, args.width, work, not args.no_hand_mask, rects + hand)
     fps = _F.fps
     i0 = int(round(args.start * fps))
     i1 = len(_F.gray) if args.end is None else min(len(_F.gray), int(round(args.end * fps)) + 1)
@@ -140,7 +161,7 @@ def main(argv=None):
                     fovs = np.arange(max(30, round(guess) - 5), min(110, round(guess) + 5) + 1, 1.0)
                 f_g = f_of(guess, h)
                 y0, p0, _ = anchored(segs, rv * (f_pass / f_g), f_g, h, w)
-                slope = mh.fov_slope(segs, rv, f_pass, h, w / 2, h / 2, y0, p0, fovs, search=search)
+                slope = mh.fov_slope(segs, rv, f_pass, h, (w - 1) / 2, (h - 1) / 2, y0, p0, fovs, search=search)
                 ok = ~np.isnan(slope)
                 if ok.sum() < 3 or not (slope[ok].max() > 1 > slope[ok].min()):
                     log("FOV estimate failed (no crossing); keeping", guess)
@@ -170,7 +191,50 @@ def main(argv=None):
         y0, p0 = solve.yaw_pitch_from_C(solve.chain(rv, solve.best_pitch0(rv)))
     log("solving")
     yaw, pitch, resid = solve.average(n, a, a + 1, R, W, np.r_[y0, p0], fixes=fixes)
-    if use_mh:
+    first = {"vfov_deg": round(fov, 2), "pair_residual_deg_median": round(float(np.median(np.degrees(resid))), 4)}
+    y1 = yaw - (np.radians(90) * np.round(np.median(yaw) / np.radians(90)) if use_mh else 0)
+    np.savetxt(work / "first_pass.csv", np.c_[np.arange(n) + i0, np.degrees(y1), np.degrees(pitch)], delimiter=",",
+               header="frame,yaw_deg,pitch_deg", comments="", fmt=["%d", "%.4f", "%.4f"])
+    refined = None
+    sd = None
+    if not args.no_refine:
+        from . import refine, targets as tg
+        from .video import hud_mask
+
+        log("decoding at full resolution")
+        hsv = tuple(int(v) for v in args.target_hsv.split(","))
+        _, fh_, fw_ = refine.decode_full(args.video, work, i0, i1, hsv)
+        screen = refine.screen_mask(hud_mask(_F.gray), fw_, fh_)
+        for x0, y0, x1, y1 in rects:
+            screen[y0:y1, x0:x1] = True
+        np.save(work / "screen_invalid.npy", screen)
+        if not args.keep_work:  # the first pass's frames are no longer needed; free the disk space now
+            src_size = _F.src_size
+            _F = Frames(_F.gray[:1].copy(), _F.mask[:1].copy(), fps, src_size)
+            for name in ("gray.npy", "lowsat.npy", "mask.npy"):
+                (work / name).unlink(missing_ok=True)
+        try:
+            refined = refine.run(work, yaw, pitch, fov, args.workers, log, targets=not args.no_targets, axes=use_mh,
+                                 fov_fixed=None if auto else float(args.fov),
+                                 pivot=(args.scene_distance or "auto") if args.legacy_camera else None)
+        except ValueError as e:  # e.g. a full 360-degree sweep
+            log(f"refinement skipped: {e}")
+    if refined is not None:
+        yaw, pitch, fov = refined["yaw"], refined["pitch"], refined["fov"]
+        f = f_of(fov, h)
+        tilt = refined["tilt_left"]
+        if use_mh:  # the last bit of yaw offset is a plain shift; leftover tilt is only reported
+            refine.shift_yaw(refined, tilt[1] - np.radians(90) * np.round(np.median(yaw + tilt[1]) / np.radians(90)))
+        yaw = refined["yaw"]
+        sd = refine.frame_sd(refined)
+        tg.save(out / "targets.pkl", refined["targets_pano"] or refined["pano"], refined["targets"])
+        pn = refined["pano"]
+        np.savez(work / "refine.npz", B=refined["B"], gain=refined["gain"], half=refined["half"], cost=refined["cost"],
+                 pano=np.array([pn.yaw0, pn.pit0, pn.res, pn.w, pn.h]), f=refined["f"])
+        import cv2
+
+        cv2.imwrite(str(out / "panorama.png"), np.nan_to_num(refined["B"]).clip(0, 255).astype(np.uint8))
+    elif use_mh:
         # yaw is only known modulo 90 (which world axis we face is invisible); centre it on 0
         yaw -= np.radians(90) * np.round(np.median(yaw) / np.radians(90))
     resid = np.degrees(resid)
@@ -179,10 +243,12 @@ def main(argv=None):
     yaw_d, pitch_d = np.degrees(yaw), np.degrees(pitch)
     with open(out / "rotations.csv", "w", newline="") as fh:
         wr = csv.writer(fh)
-        wr.writerow(["frame", "time_s", "yaw_deg", "pitch_deg", "yaw_speed_dps", "pitch_speed_dps"])
+        wr.writerow(["frame", "time_s", "yaw_deg", "pitch_deg", "yaw_speed_dps", "pitch_speed_dps"]
+                    + ([] if sd is None else ["yaw_sd_deg", "pitch_sd_deg"]))
         ys, ps = np.gradient(yaw_d, t), np.gradient(pitch_d, t)
         for i in range(n):
-            wr.writerow([i + i0, f"{t[i]:.4f}", f"{yaw_d[i]:.3f}", f"{pitch_d[i]:.3f}", f"{ys[i]:.2f}", f"{ps[i]:.2f}"])
+            wr.writerow([i + i0, f"{t[i]:.4f}", f"{yaw_d[i]:.4f}", f"{pitch_d[i]:.4f}", f"{ys[i]:.2f}", f"{ps[i]:.2f}"]
+                        + ([] if sd is None else [f"{sd[i, 0]:.4f}", f"{sd[i, 1]:.4f}"]))
     fix_resid = None
     if fixes is not None and len(fixes):
         ft = fixes[:, 0].astype(int)
@@ -198,7 +264,39 @@ def main(argv=None):
         "consecutive_cost_median": round(float(np.median(cost)), 3),
         "pair_residual_deg_median": round(float(np.median(resid)), 4),
         "pair_residual_deg_p95": round(float(np.percentile(resid, 95)), 4),
+        "refined": refined is not None,
     }
+    if refined is not None:
+        half = np.degrees(refined["half"])
+        half = half[np.isfinite(half).all(1)]
+        rsd = 1.4826 * np.median(np.abs(half - np.median(half, 0)), 0) / 2
+        summary.update({
+            "first_pass": first,
+            "fov_scan": [[float(a), round(float(b), 4)] for a, b in refined["fov_scan"]],
+            "targets": len(refined["targets"]),
+            "camera_model": ("turning about its own centre" if refined["pivot_inv_depth"] is None else
+                             "Minecraft before 1.14: centre 0.1 blocks behind the pivot"),
+            "pivot_inv_depth": refined["pivot_inv_depth"],
+            "scene_distance_blocks": (None if not refined["pivot_inv_depth"] else
+                                      round(refine.PIVOT_OFFSET / refined["pivot_inv_depth"], 2)),
+            "precision_note": "noise of one frame's angle, from fitting two halves of its pixels separately; "
+                              "does not include errors shared by all frames (focal length, absolute offset)",
+            "yaw_noise_deg": round(float(rsd[0]), 4), "pitch_noise_deg": round(float(rsd[1]), 4),
+            "yaw_noise_deg_p95": round(float(np.percentile(np.abs(half[:, 0]), 95) / 2), 4),
+            "pitch_noise_deg_p95": round(float(np.percentile(np.abs(half[:, 1]), 95) / 2), 4),
+            "leftover_tilt_deg": [round(float(np.degrees(tilt[0])), 3), round(float(np.degrees(tilt[2])), 3)],
+        })
+    if refined is not None:
+        from . import lattice
+
+        step = lattice.find_step(yaw_d, pitch_d)
+        summary["mouse_step"] = None if step is None else {
+            "step_deg": round(step[0], 5), "strength": round(step[1], 3), "chance_level": round(step[2], 3),
+            "minecraft_sensitivity_percent": round(lattice.sensitivity_percent(step[0]), 1),
+            "note": "angle per mouse count, found as a lattice in the frame-to-frame changes"}
+        if step is not None:
+            log(f"mouse step {step[0]:.4f} deg per count (lattice strength {step[1]:.2f}): Minecraft sensitivity "
+                f"{lattice.sensitivity_percent(step[0]):.0f} %")
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     np.savez(work / "solution.npz", t=t, yaw=yaw_d, pitch=pitch_d, cost=cost, ov=ov, rv=rv, resid=resid,
              fixes=np.zeros((0, 4)) if fixes is None else fixes,
@@ -214,5 +312,8 @@ def main(argv=None):
         render(args.video, out, step=10.0)
         log("wrote", out / "overlay.mp4")
     if not args.keep_work:
-        for name in ("gray.npy", "lowsat.npy", "mask.npy"):
+        for g in work.glob("gain_*.npy"):
+            g.unlink()
+        for name in ("gray.npy", "lowsat.npy", "mask.npy", "full_gray.npy", "full_bits.npy", "bg_prior.npy",
+                     "model.npz", "model_presence.npz", "model_cross0.npz", "model_cross1.npz", "runs.npy", "layers.pkl"):
             (work / name).unlink(missing_ok=True)

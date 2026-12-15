@@ -38,6 +38,7 @@ def render(video: Path, outdir: Path, step: float = 10.0) -> Path:
     fps = cap.get(cv2.CAP_PROP_FPS)
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     f = h / 2 / np.tan(np.radians(summ["vfov_deg"] / 2))
+    pivot = summ.get("pivot_inv_depth") or 0.0
 
     # world grid: lines of constant yaw and constant pitch, sampled densely
     lo_y, hi_y = np.degrees(yaw.min()) - 60, np.degrees(yaw.max()) + 60
@@ -64,15 +65,15 @@ def render(video: Path, outdir: Path, step: float = 10.0) -> Path:
             for d in dirs:
                 r = d @ C  # world -> camera: C^T d
                 vis = r[:, 2] > 0.05
-                px = np.stack([f * r[:, 0] / np.where(vis, r[:, 2], 1) + w / 2,
-                               f * r[:, 1] / np.where(vis, r[:, 2], 1) + h / 2], 1)
+                z = np.where(vis, r[:, 2] + pivot, 1)  # pivot: camera centre behind the point it turns about
+                px = np.stack([f * r[:, 0] / z + (w - 1) / 2, f * r[:, 1] / z + (h - 1) / 2], 1)
                 for a, b, va, vb in zip(px[:-1], px[1:], vis[:-1], vis[1:]):
                     if va and vb and abs(a[0]) < 4 * w and abs(a[1]) < 4 * h:
                         cv2.line(img, tuple(int(v) for v in a), tuple(int(v) for v in b), (80, 255, 80), 1, cv2.LINE_AA)
             for gy in np.arange(np.floor(lo_y / step) * step, hi_y, step):
                 d = np.array([np.sin(np.radians(gy)), 0.0, np.cos(np.radians(gy))]) @ C
                 if d[2] > 0.1:
-                    x, y = f * d[0] / d[2] + w / 2, f * d[1] / d[2] + h / 2
+                    x, y = f * d[0] / (d[2] + pivot) + (w - 1) / 2, f * d[1] / (d[2] + pivot) + (h - 1) / 2
                     if 0 <= x < w and 0 <= y < h:
                         cv2.putText(img, f"{gy:.0f}", (int(x) + 3, int(y) - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                                     (80, 255, 80), 1, cv2.LINE_AA)

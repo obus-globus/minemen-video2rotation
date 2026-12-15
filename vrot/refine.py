@@ -1,0 +1,1035 @@
+"""Refine per-frame yaw/pitch by aligning every frame to a panorama of the static scene.
+
+The first solution (chained frame-to-frame rotations + edge fixes) is good to a fraction of a degree.
+With it, all frames are merged into one panorama of the static background; each frame is then aligned
+to that panorama with only its own yaw and pitch free (Gauss-Newton on intensities, full resolution).
+Rebuilding the panorama from the better rotations and repeating converges in a few rounds. Each frame
+is measured against the same world model, so there is no drift and no smoothing between frames.
+"""
+
+import cv2
+import numpy as np
+
+from .pano import (Cam, Pano, box_inv_depth, downscale, footprint, frame_to_pano_maps, pano_to_frame_maps,
+                   view_rays)
+from .solve import cam2world
+
+BIT_LOWSAT, BIT_TARGET = 1, 2
+
+
+class Model:
+    """Panorama image, validity and image gradients at several pyramid levels."""
+
+    def __init__(self, pano: Pano, img: np.ndarray, valid: np.ndarray, levels):
+        self.pano, self.img, self.valid = pano, img.astype(np.float32), valid.astype(np.float32)
+        self.lv = {}
+        for lv in levels:
+            self.lv[lv] = self._level(lv)
+
+    def _level(self, lv):
+        if lv == 0:
+            pano, img, valid = self.pano, self.img, self.valid
+        else:
+            v = downscale(self.valid, lv)
+            img = downscale(self.img * self.valid, lv) / np.maximum(v, 1e-6)
+            pano, valid = self.pano.level(lv), (v > 0.999).astype(np.float32)
+        gu = np.zeros_like(img)
+        gv = np.zeros_like(img)
+        gu[:, 1:-1] = (img[:, 2:] - img[:, :-2]) * 0.5
+        gv[1:-1, :] = (img[2:, :] - img[:-2, :]) * 0.5
+        good = cv2.erode(valid, np.ones((3, 3), np.uint8))  # gradients need valid neighbours
+        return pano, img, good, gu, gv
+
+
+def splat(gray, invalid, C, cam: Cam, pano: Pano, dirs, inv=None):
+    """Warp a frame into its panorama footprint. Returns box, values (float32), valid (bool).
+    inv: inverse-depth map of the panorama for a camera with a pivot offset (see pano.view_rays)."""
+    box = footprint(cam, C, pano)
+    x, y = pano_to_frame_maps(dirs, box, C, cam, inv)
+    val = cv2.remap(gray, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    bad = cv2.remap(invalid, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1)
+    ok = (bad < 0.01) & (x > 0.5) & (y > 0.5) & (x < cam.w - 1.5) & (y < cam.h - 1.5)
+    return box, val, ok
+
+
+def sigma_of(r: np.ndarray) -> float:
+    if r.size > 20000:
+        r = r[:: r.size // 20000]
+    return float(1.4826 * np.median(np.abs(r))) if r.size else 0.0
+
+
+def _rays(X, Y, C):
+    return (C[0, 0] * X + C[0, 1] * Y + C[0, 2], C[1, 0] * X + C[1, 1] * Y + C[1, 2],
+            C[2, 0] * X + C[2, 1] * Y + C[2, 2])
+
+
+def _sample(img, u, v):
+    return cv2.remap(img, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0).ravel()
+
+
+def _pack(a, width=512):
+    """1-D array -> 2-D (rows, width), zero padded (cv2.remap limits map sizes to 32767 per side)."""
+    out = np.zeros(-(-a.size // width) * width, np.float32)
+    out[: a.size] = a
+    return out.reshape(-1, width)
+
+
+def _duv(d, dd, res):
+    """Change of panorama (u, v) for a change dd of the (unnormalised) world ray d."""
+    dx, dy, dz = d
+    ddx, ddy, ddz = dd
+    r2 = dx * dx + dz * dz
+    n2 = r2 + dy * dy
+    du = (dz * ddx - dx * ddz) / r2
+    dv = (ddy * r2 - dy * (dx * ddx + dz * ddz)) / (np.sqrt(r2) * n2)
+    return (du * np.float32(res)).ravel(), (dv * np.float32(res)).ravel()
+
+
+def align_frame(pyr, yaw, pitch, cam: Cam, model: Model, levels=(2, 1, 0), max_iter=15, keep=0.3, subset=None,
+                stride0=2, centre=(0.0, 0.0), rho=None):
+    """Gauss-Newton fit of one frame's yaw/pitch to the panorama model.
+
+    pyr: {level: (image float32, valid bool)}. Only the `keep` fraction of pixels with the strongest
+    model gradient is used (flat areas carry no information); at level 0 candidates are every
+    stride0-th pixel (neighbouring pixels of compressed video are far from independent).
+    subset: optional {level: bool mask} to restrict the pixels further (split-half precision).
+    Returns yaw, pitch, info: cost (mean |residual|), n, cov (2x2, rad^2), fterms (normal-equation
+    pieces for the corrections shared by all frames, see global_update; centre = (yaw, pitch) about
+    which the panorama stretch is defined)."""
+    info = {"cost": np.inf, "n": 0, "cov": np.full((2, 2), np.inf), "fterms": None, "sigma": 0.0}
+    for lv in levels:
+        img, ok = pyr[lv]
+        cl = cam.level(lv)
+        pano, pimg, pvalid, gu, gv = model.lv[lv]
+        st = stride0 if lv == 0 else 1
+        Xs, Ys = cl.X[::st, ::st], cl.Y[::st, ::st]
+        # choose pixels: valid in frame and model, strongest model gradient
+        C = cam2world(np.array(yaw), np.array(pitch)).astype(np.float32)
+        u, v = pano.uv(*view_rays(Xs, Ys, C, rho))
+        pv = cv2.remap(pvalid, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        g2 = (cv2.remap(gu, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0) ** 2
+              + cv2.remap(gv, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0) ** 2)
+        cand = ok[::st, ::st] & (pv > 0.999)
+        if subset is not None:
+            cand &= subset[lv][::st, ::st]
+        if cand.sum() < 200:
+            info["fail"] = True
+            break
+        thr = np.quantile(g2[cand][:: max(1, cand.sum() // 50000)], 1 - keep)
+        sel = cand & (g2 >= thr)
+        X, Y, I = _pack(Xs[sel]), _pack(Ys[sel]), _pack(img[::st, ::st][sel]).ravel()
+        live = _pack(np.ones(int(sel.sum()), np.float32)).ravel() > 0
+        res = np.float32(pano.res)
+        for it in range(max_iter):
+            cy, sy, cp, sp = np.cos(yaw), np.sin(yaw), np.cos(pitch), np.sin(pitch)
+            C = cam2world(np.array(yaw), np.array(pitch)).astype(np.float32)
+            # dC/dpitch for C = Ry(yaw) Rx(-pitch)
+            Cp = np.array([[0, -sy * cp, -sy * sp], [0, -sp, cp], [0, -cy * cp, -cy * sp]], np.float32)
+            d, dq, which, dinv, Zc = view_rays(X, Y, C, rho, detail=True)
+            u, v = pano.uv(*d)
+            dup, dvp = _duv(d, tuple(Cp[i, 0] * X + Cp[i, 1] * Y + Cp[i, 2] * Zc for i in range(3)), res)
+            P, w0, Gu, Gv = (_sample(a, u, v) for a in (pimg, pvalid, gu, gv))
+            Jy = Gu * res  # yaw only shifts the panorama sideways
+            Jp = Gu * dup + Gv * dvp
+            r = I - P
+            good = live & (w0 > 0.999)
+            s = max(sigma_of(r[good]), 1.0)
+            w = good / (1.0 + (r / (2.5 * s)) ** 2)
+            A = np.array([[np.sum(w * Jy * Jy), np.sum(w * Jy * Jp)], [0, np.sum(w * Jp * Jp)]], float)
+            A[1, 0] = A[0, 1]
+            b = np.array([np.sum(w * Jy * r), np.sum(w * Jp * r)], float)
+            A += np.eye(2) * 1e-9 * np.trace(A)
+            dl = np.linalg.solve(A, b)
+            step = np.hypot(*dl) * cl.fx
+            if step > 3.0:  # never jump more than a few pixels of this level at once
+                dl *= 3.0 / step
+            yaw, pitch = yaw + dl[0], pitch + dl[1]
+            if step < (0.003 if lv == levels[-1] else 0.03):
+                break
+        # shared parameters. Focal length: a larger f magnifies the rendering about the image centre
+        # (rays shrink towards the axis). Stretch: the panorama scaled sideways / vertically about `centre`.
+        Cf = C.copy()
+        Cf[:, 2] = 0
+        duf, dvf = _duv(d, tuple(-a for a in _rays(X, Y, Cf)), res)
+        uc, vc = pano.uv_of(*centre)
+        cols = [Gu * duf + Gv * dvf, -Gu * (u.ravel() - np.float32(uc)), -Gv * (v.ravel() - np.float32(vc))]
+        if rho is not None:  # inverse depth of each wall of the box
+            dui, dvi = _duv(d, dq, res)
+            Ji = (Gu * dui + Gv * dvi) * dinv.ravel()
+            cols += [np.where(which.ravel() == k, Ji, 0) for k in range(6)]
+        Jg = np.stack(cols, 1)
+        Jt = np.stack([Jy, Jp], 1)
+        wJg = Jg * w[:, None]
+        info.update(cost=float(np.mean(np.abs(r[good]))), n=int(np.sum(good)), sigma=s,
+                    cov=s * s * np.linalg.inv(A) * st * st,
+                    fterms=(A, b, (Jt.T @ wJg).astype(float), (Jg.T @ wJg).astype(float), (wJg.T @ r).astype(float)))
+    return yaw, pitch, info
+
+
+def global_update(fterms, fix_f=False, walls="fixed"):
+    """Gauss-Newton step for the parameters shared by all frames, with each frame's own yaw/pitch
+    eliminated: (delta log f, sideways stretch, vertical stretch of the panorama[, six inverse wall
+    depths of the pivot-offset model]).
+
+    Focal length and the angular scale of the whole solution nearly cancel (a longer focal length with
+    proportionally smaller rotations explains the frames almost as well; only the wide-angle parts of
+    the image tell them apart). Stepping f alone against a fixed panorama therefore crawls. Solving for
+    f and the stretch together moves along that valley."""
+    H = g = None
+    for ft in fterms:
+        if ft is None:
+            continue
+        A, b, Cg, Dg, eg = ft
+        Ai_C = np.linalg.solve(A, Cg)
+        H = (Dg - Cg.T @ Ai_C) if H is None else H + Dg - Cg.T @ Ai_C
+        g = (eg - Ai_C.T @ b) if g is None else g + eg - Ai_C.T @ b
+    if H is None:
+        return np.zeros(3)
+    # optional constraints as a basis T of allowed steps: x = T z
+    m = len(g)
+    cols = [np.eye(m)[i] for i in range(0 if not fix_f else 1, 3)]
+    if m > 3 and walls == "tied":
+        cols += [np.r_[np.zeros(3), np.ones(m - 3)]]
+    elif m > 3 and walls == "free":
+        cols += [np.eye(m)[i] for i in range(3, m)]
+    T = np.array(cols).T
+    Hz = T.T @ H @ T
+    Hz = Hz + np.eye(len(Hz)) * 1e-9 * np.trace(Hz)  # walls nobody looks at have no data
+    return T @ np.linalg.solve(Hz, T.T @ g)
+
+
+# ---------------------------------------------------------------------------------------------
+# multiprocessing workers: frames come from memmaps in the work dir, models from files there
+# ---------------------------------------------------------------------------------------------
+
+_G: dict = {}
+
+
+def _init(work: str):
+    cv2.setNumThreads(1)
+    from pathlib import Path
+
+    work = Path(work)
+    _G["work"] = work
+    _G["gray"] = np.load(work / "full_gray.npy", mmap_mode="r")
+    _G["bits"] = np.load(work / "full_bits.npy", mmap_mode="r")
+    _G["k9"] = np.ones((9, 9), np.uint8)
+    _G["cache"] = {}
+
+
+def _cached(kind, path, loader):
+    """Per-worker cache of the newest file of each kind (models and gain maps change between rounds)."""
+    key = (kind, str(path))
+    if _G["cache"].get(kind, (None,))[0] != key:
+        _G["cache"][kind] = (key, loader(path))
+    return _G["cache"][kind][1]
+
+
+def _cam(f: float) -> Cam:
+    n, h, w = _G["gray"].shape
+    return _cached("cam", f, lambda f: Cam(w, h, f, f))
+
+
+def _gain(path):
+    import os
+
+    return None if path is None else _cached("gain", (path, os.stat(path).st_mtime_ns), lambda k: np.load(k[0]))
+
+
+def _screen():
+    """HUD and other screen-fixed pixels (the file grows during refinement, see estimate_gain)."""
+    import os
+
+    path = _G["work"] / "screen_invalid.npy"
+    return _cached("screen", (str(path), os.stat(path).st_mtime_ns), lambda k: np.load(k[0]).astype(np.uint8))
+
+
+def frame_invalid(t: int, use_targets: bool = False) -> np.ndarray:
+    """uint8 mask of frame pixels that are not static background."""
+    bits = _G["bits"][t]
+    bad = cv2.dilate(bits & BIT_LOWSAT, _G["k9"]) | _screen()
+    if not use_targets:
+        bad = bad | cv2.dilate((bits & BIT_TARGET), _G["k9"])
+    return (bad > 0).astype(np.uint8)
+
+
+def frame_image(t: int, gain) -> np.ndarray:
+    g = np.asarray(_G["gray"][t]).astype(np.float32)
+    return g if gain is None else g / gain
+
+
+def frame_pyramid(t, levels, gain=None, use_targets=False):
+    g = frame_image(t, gain)
+    ok = 1.0 - frame_invalid(t, use_targets).astype(np.float32)
+    return {lv: (downscale(g, lv), downscale(ok, lv) > 0.999) for lv in levels}
+
+
+def _dirs(pano: Pano):
+    return _cached("dirs", (pano.yaw0, pano.pit0, pano.res, pano.w, pano.h), lambda _: pano.dirs())
+
+
+def _inv(pano: Pano, rho):
+    """Inverse-depth map of the panorama for the pivot-offset box model, or None."""
+    if rho is None:
+        return None
+    key = (pano.yaw0, pano.pit0, pano.res, pano.w, pano.h, tuple(float(r) for r in rho))
+    return _cached("inv", key, lambda _: box_inv_depth(*_dirs(pano), rho))
+
+
+def _accum_task(args):
+    """Sums for the background panorama at pyramid level lv. Without a prior: per-pixel histograms
+    (for a median); with one: robust weighted sums around it."""
+    pano, lv, f, ts, yaw, pitch, gain_path, prior_path, scale, rho = args
+    cam = _cam(f).level(lv)
+    pl = pano.level(lv)
+    dirs = _dirs(pl)
+    inv_map = _inv(pl, rho)
+    gain = _gain(gain_path)
+    prior = None if prior_path is None else np.load(prior_path)
+    if prior is None:
+        hist = np.zeros((64, pl.h, pl.w), np.uint16)
+        vv, uu = np.mgrid[0:pl.h, 0:pl.w]
+    else:
+        S = np.zeros((pl.h, pl.w), np.float32)
+        Wt = np.zeros((pl.h, pl.w), np.float32)
+    for i, t in enumerate(ts):
+        g = downscale(frame_image(t, gain), lv)
+        inv = downscale(frame_invalid(t).astype(np.float32), lv)
+        C = cam2world(np.array(yaw[i]), np.array(pitch[i]))
+        (u0, v0, u1, v1), val, ok = splat(g, inv, C, cam, pl, dirs, inv_map)
+        if prior is None:
+            b = np.clip(val / 4, 0, 63).astype(np.intp)
+            np.add.at(hist, (b[ok], vv[v0:v1, u0:u1][ok], uu[v0:v1, u0:u1][ok]), 1)
+        else:
+            pr = prior[v0:v1, u0:u1]
+            w = ok / (1.0 + ((val - pr) / scale) ** 2)
+            w[np.isnan(pr)] = ok[np.isnan(pr)]
+            S[v0:v1, u0:u1] += w * val
+            Wt[v0:v1, u0:u1] += w
+    return (hist,) if prior is None else (S, Wt)
+
+
+def build_background(pool, workers, pano: Pano, lv, f, yaw, pitch, work, gain_path=None, prior=None, scale=6.0,
+                     frames=None, rho=None):
+    """Background panorama at level lv (float32, NaN where not seen)."""
+    ts = np.arange(len(yaw)) if frames is None else np.asarray(frames)
+    parts = [ts[i::workers] for i in range(workers)]
+    pl = pano.level(lv)
+    if prior is None:  # median via coarse histograms, then one robust mean around it
+        res = pool.map(_accum_task, [(pano, lv, f, p, yaw[p], pitch[p], gain_path, None, scale, rho) for p in parts])
+        hist = sum(r[0].astype(np.uint32) for r in res)
+        cnt = hist.sum(0)
+        med = (np.argmax(np.cumsum(hist, 0) * 2 >= cnt[None], 0) * 4 + 2).astype(np.float32)
+        med[cnt < 3] = np.nan
+        prior = med
+        scale = max(scale, 6.0)
+    path = work / "bg_prior.npy"
+    np.save(path, prior)
+    res = pool.map(_accum_task, [(pano, lv, f, p, yaw[p], pitch[p], gain_path, str(path), scale, rho) for p in parts])
+    S = sum(r[0] for r in res)
+    Wt = sum(r[1] for r in res)
+    return np.where(Wt > 0.5, S / np.maximum(Wt, 1e-6), np.nan).astype(np.float32)
+
+
+def save_model(path, pano: Pano, img):
+    np.savez(path, pano=np.array([pano.yaw0, pano.pit0, pano.res, pano.w, pano.h]), img=img)
+
+
+def _model(path, levels):
+    def load(path):
+        z = np.load(path)
+        pano = Pano(*z["pano"][:3], int(z["pano"][3]), int(z["pano"][4]))
+        return Model(pano, np.nan_to_num(z["img"]), np.isfinite(z["img"]), levels)
+
+    import os
+
+    return _cached("model", (path, levels, os.stat(path).st_mtime_ns), lambda _: load(path))
+
+
+def _layers(path):
+    import os
+
+    from . import targets as tg
+
+    return None if path is None else _cached("layers", (path, os.stat(path).st_mtime_ns), lambda k: tg.load(k[0])[1])
+
+
+def _composite(base: Model, layers, alive, levels):
+    """Background with the layers of the targets alive in this frame pasted in."""
+    img, valid = base.img.copy(), base.valid.copy()
+    for k in alive:
+        t = layers[k]
+        u0, v0, u1, v1 = t.box
+        a = np.where(np.isfinite(t.img), t.soft, 0)
+        sub = img[v0:v1, u0:u1]
+        sub[:] = a * np.nan_to_num(t.img) + (1 - a) * sub
+        valid[v0:v1, u0:u1][a > 0.5] = 1
+    return Model(base.pano, img, valid, levels)
+
+
+def _align_task(args):
+    """Models are stored at pyramid level `base`; frame level lv uses model level lv - base.
+    With layers_path (base must be 0), targets are part of the model instead of being masked out."""
+    ts, yaw, pitch, f, model_path, gain_path, levels, base, layers_path, split, centre, rho = args
+    mlv = tuple(lv - base for lv in levels)
+    layers = _layers(layers_path)
+    model = _model(model_path, mlv if layers is None else (0,))
+    gain = _gain(gain_path)
+    cam = _cam(f).level(base)
+    out = []
+    for i, t in enumerate(ts):
+        pyr = frame_pyramid(t, levels, gain, use_targets=layers is not None)
+        pyr = {lv - base: v for lv, v in pyr.items()}
+        m = model
+        if layers is not None:
+            alive = tuple(k for k, tg in enumerate(layers) if tg.start <= t < tg.end)
+            m = _cached("composite", (model_path, layers_path, alive, mlv),
+                        lambda _: _composite(model, layers, alive, mlv))
+        y, p, info = align_frame(pyr, yaw[i], pitch[i], cam, m, mlv, centre=centre, rho=rho)
+        extra = None
+        if split:  # two more fits on complementary checkerboard halves, for a precision estimate
+            ck = _cached("checker", (cam.h, cam.w, split), lambda k: checker(*k))
+            ya, pa, _ = align_frame(pyr, y, p, cam, m, mlv[-1:], subset={mlv[-1]: ck}, rho=rho)
+            yb, pb, _ = align_frame(pyr, y, p, cam, m, mlv[-1:], subset={mlv[-1]: ~ck}, rho=rho)
+            extra = ((ya - yb) * np.cos(p), pa - pb)
+        out.append((t, y, p, info["cost"], info["n"], info["cov"], info["fterms"], extra))
+    return out
+
+
+def align_all(pool, yaw, pitch, f, model_path, gain_path, levels, base=0, frames=None, chunk=24,
+              layers_path=None, split=0, centre=(0.0, 0.0), rho=None):
+    """Align frames to the model. Returns yaw, pitch, cost, n, cov, {frame: shared-parameter terms},
+    split-half differences."""
+    ts = np.arange(len(yaw)) if frames is None else np.asarray(frames)
+    jobs = [(ts[s:s + chunk], yaw[ts[s:s + chunk]], pitch[ts[s:s + chunk]], f, str(model_path), gain_path, levels,
+             base, None if layers_path is None else str(layers_path), split, centre, rho)
+            for s in range(0, len(ts), chunk)]
+    y, p = yaw.copy(), pitch.copy()
+    cost = np.full(len(yaw), np.nan)
+    cnt = np.zeros(len(yaw), int)
+    cov = np.full((len(yaw), 2, 2), np.inf)
+    half = np.full((len(yaw), 2), np.nan)
+    fterms = {}
+    for res in pool.imap_unordered(_align_task, jobs):
+        for t, yy, pp, c, k, cv_, ft, extra in res:
+            y[t], p[t], cost[t], cnt[t], cov[t] = yy, pp, c, k, cv_
+            fterms[int(t)] = ft
+            if extra is not None:
+                half[t] = extra
+    return y, p, cost, cnt, cov, fterms, half
+
+
+def _gain_task(args):
+    """Screen-space sums of frame / rendered background (the vignette shows up as their ratio), and how
+    often each screen pixel is far off the background even after the current gain (hand, overlays)."""
+    ts, yaw, pitch, f, model_path, lv, gain_path, rho = args
+    model = _model(model_path, (0,))
+    pano, pimg, pvalid = model.lv[0][:3]
+    cam = _cam(f).level(lv)
+    gain = _gain(gain_path)
+    gl = None if gain is None else downscale(gain, lv)
+    S, N, base_n, bad_n = (np.zeros((cam.h, cam.w), np.float32) for _ in range(4))
+    for i, t in enumerate(ts):
+        g = downscale(np.asarray(_G["gray"][t]).astype(np.float32), lv)
+        ok = downscale(1.0 - frame_invalid(t).astype(np.float32), lv) > 0.999
+        C = cam2world(np.array(yaw[i]), np.array(pitch[i]))
+        u, v = frame_to_pano_maps(cam, C, pano, rho)
+        P = cv2.remap(pimg, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        pv = cv2.remap(pvalid, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        ratio = g / np.maximum(P, 1.0)
+        base = ok & (pv > 0.999) & (P > 8)
+        good = base & (ratio > 0.5) & (ratio < 2.0)
+        S += np.where(good, ratio, 0)
+        N += good
+        base_n += base
+        if gl is not None:
+            bad_n += base & (np.abs(ratio / gl - 1) > 0.25)
+    return S, N, base_n, bad_n
+
+
+def estimate_gain(pool, workers, yaw, pitch, f, model_path, lv, shape, frames=None, sigma=0.012, gain_path=None,
+                  rho=None):
+    """Screen-fixed brightness gain (e.g. Minecraft's vignette): smooth map with median 1, full resolution.
+
+    model_path: background stored at level lv. sigma: smoothing radius as a fraction of the frame width.
+    With gain_path (the current gain) also returns a full-resolution mask of screen pixels that disagree
+    with the background in a large share of frames: screen-fixed things the colour masks missed."""
+    ts = np.arange(len(yaw)) if frames is None else np.asarray(frames)
+    parts = [ts[i::workers] for i in range(workers)]
+    res = pool.map(_gain_task, [(p, yaw[p], pitch[p], f, str(model_path), lv, gain_path, rho) for p in parts])
+    S, N, base_n, bad_n = (sum(r[j] for r in res) for j in range(4))
+    ok = (N >= 0.02 * len(ts)).astype(np.float32)
+    g = np.where(ok > 0, S / np.maximum(N, 1), 0).astype(np.float32)
+    sg = sigma * g.shape[1]
+    # normalised convolution: smooth where known, extrapolate into never-valid (HUD) areas
+    num, den = g * ok, ok
+    for k in (1, 4, 16):
+        nb, db = cv2.GaussianBlur(num, (0, 0), sg * k), cv2.GaussianBlur(den, (0, 0), sg * k)
+        gk = nb / np.maximum(db, 1e-6)
+        out = gk if k == 1 else np.where(filled, out, gk)
+        filled = (db > 0.05) if k == 1 else (filled | (db > 0.05))
+    out = np.where(filled, out, 1.0)
+    out /= np.median(out[ok > 0]) if ok.any() else 1.0
+    h, w = shape
+    gain = cv2.resize(out, (w, h), interpolation=cv2.INTER_LINEAR).clip(0.3, 3.0).astype(np.float32)
+    outlier = (base_n >= 0.05 * len(ts)) & (bad_n > 0.4 * base_n)
+    outlier = cv2.morphologyEx(outlier.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    outlier = cv2.dilate(outlier, np.ones((5, 5), np.uint8))
+    return gain, cv2.resize(outlier, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+
+
+def f_of(fov_deg: float, h: int) -> float:
+    return (h / 2) / np.tan(np.radians(fov_deg / 2))
+
+
+def fov_of(f: float, h: int) -> float:
+    return float(np.degrees(2 * np.arctan((h / 2) / f)))
+
+
+class Solver:
+    """State of the refinement: trajectory, focal length, gain map, background panorama."""
+
+    def __init__(self, pool, workers, work, yaw, pitch, f, log=print):
+        self.pool, self.workers, self.work, self.log = pool, workers, work, log
+        self.yaw, self.pitch, self.f = yaw.copy(), pitch.copy(), float(f)
+        n, self.h, self.w = np.load(work / "full_gray.npy", mmap_mode="r").shape
+        self.n = n
+        self.gain_path = None
+        self.model_path = work / "model.npz"
+        self.cost = self.cov = None
+        self.rho = None  # pivot-offset box model: six inverse wall depths, or None for a pure rotation
+        self.fix_f = False  # the focal length is given, not fitted
+        self.walls = "fixed"  # inverse wall depths: "fixed" (given), "tied" (fit one common value) or "free"
+        self.version = 0
+        self.min_target_radius = np.radians(0.8)
+
+    def pano(self, yaw=None, pitch=None, f=None) -> Pano:
+        """Panorama grid for a trajectory; the grid of the main trajectory is kept while it still fits,
+        so that successive backgrounds line up pixel for pixel."""
+        main = yaw is None and f is None
+        f = f or self.f
+        yaw, pitch = self.yaw if yaw is None else yaw, self.pitch if pitch is None else pitch
+        cam = Cam(self.w, self.h, f, f)
+        if main and getattr(self, "_pano", None) is not None:
+            tight = Pano.covering(yaw, pitch, cam, 1.2 * f, margin=0.0)
+            pn = self._pano
+            if (abs(np.log(pn.res / (1.2 * f))) < 0.02 and tight.yaw0 >= pn.yaw0 and tight.pit0 >= pn.pit0
+                    and tight.yaw0 + tight.w / tight.res <= pn.yaw0 + pn.w / pn.res
+                    and tight.pit0 + tight.h / tight.res <= pn.pit0 + pn.h / pn.res):
+                return pn
+        pn = Pano.covering(yaw, pitch, cam, 1.2 * f, margin=np.radians(3))
+        if main:
+            self._pano = pn
+            self.B = None
+        return pn
+
+    def round(self, lv, levels, frames=None, fit_f=False, traj=None, f=None, quiet=False, split=0):
+        """Build the background at level lv from the current trajectory, then align frames to it.
+        fit_f: also update the focal length and the angular scale of the trajectory (global_update).
+        traj/f: evaluate another trajectory/focal length without adopting it. Returns the median cost,
+        the aligned trajectory and the shared-parameter step."""
+        yaw, pitch = (self.yaw, self.pitch) if traj is None else traj
+        f = f or self.f
+        pano = self.pano(*((None, None, None) if traj is None else (yaw, pitch, f)))
+        prior = self._prior(pano, lv) if traj is None else None
+        B = build_background(self.pool, self.workers, pano, lv, f, yaw, pitch, self.work, self.gain_path,
+                             prior=prior, frames=frames, rho=self.rho)
+        save_model(self.model_path, pano.level(lv), B)
+        centre = (float(np.mean(yaw)), float(np.mean(pitch)))
+        y, p, cost, cnt, cov, fterms, half = align_all(self.pool, yaw, pitch, f, self.model_path, self.gain_path,
+                                                       levels, base=lv, frames=frames, split=split, centre=centre,
+                                                       rho=self.rho)
+        ts = np.arange(self.n) if frames is None else frames
+        move = np.degrees(np.hypot((y - yaw) * np.cos(pitch), p - pitch))[ts]
+        c = float(np.nanmedian(cost))
+        g = global_update(fterms.values(), self.fix_f, self.walls) if fit_f else np.zeros(3)
+        if not quiet:
+            self.log(f"  level {lv} fov {fov_of(f, self.h):.3f}: moved median {np.median(move):.4f} p95 "
+                     f"{np.percentile(move, 95):.4f} deg, cost {c:.3f}"
+                     + (f", step: log f {g[0]:+.5f}, stretch {g[1]:+.5f} {g[2]:+.5f}" if fit_f else "")
+                     + (f", walls {np.round(self.rho, 4).tolist()}" if fit_f and self.rho is not None else ""))
+        if traj is None:
+            self.yaw, self.pitch, self.cost, self.cov, self.half = y, p, cost, cov, half
+            self.B, self.B_pano, self.B_lv = B, pano, lv
+            if fit_f:
+                self.apply_global(g)
+        return c, (y, p), g
+
+    def _prior(self, pano, lv):
+        """Last background, resampled to level lv, if it is on the same panorama grid (saves the median pass)."""
+        if getattr(self, "B", None) is None or self.B_pano is not pano:
+            return None
+        pl = pano.level(lv)
+        return self.B if self.B.shape == (pl.h, pl.w) else cv2.resize(self.B, (pl.w, pl.h), interpolation=cv2.INTER_LINEAR)
+
+    def background(self, lv=0):
+        """(Re)build the background from the current trajectory without aligning."""
+        pano = self.pano()
+        prior = self._prior(pano, lv)
+        self.B = build_background(self.pool, self.workers, pano, lv, self.f, self.yaw, self.pitch, self.work,
+                                  self.gain_path, prior=prior, rho=self.rho)
+        self.B_pano, self.B_lv = pano, lv
+        save_model(self.model_path, pano.level(lv), self.B)
+
+    def find_targets(self, lv=2, thr=14.0, chunk=24):
+        """Targets from per-pixel on/off runs of the target colour in panorama space (see targets.py)."""
+        from . import targets as tg
+
+        pano = self.pano()
+        B = build_background(self.pool, self.workers, pano, lv, self.f, self.yaw, self.pitch, self.work, self.gain_path,
+                             rho=self.rho)
+        path = self.work / "model_presence.npz"
+        save_model(path, pano.level(lv), B)
+        pl = pano.level(lv)
+        jobs = [(np.arange(s, min(self.n, s + chunk)), self.yaw[s:s + chunk], self.pitch[s:s + chunk], self.f, pano, lv,
+                 str(path), self.gain_path, thr, self.rho) for s in range(0, self.n, chunk)]
+        tr = tg.RunTracker((pl.h, pl.w))
+        state = np.empty((pl.h, pl.w), np.uint8)
+        for res in self.pool.imap(_presence_task, jobs):
+            for t, (u0, v0, u1, v1), st in res:
+                state.fill(tg.UNKNOWN)
+                state[v0:v1, u0:u1] = st
+                tr.push(t, state)
+        runs = tr.finish(self.n)
+        np.save(self.work / "runs.npy", runs)
+        segs = tg.segment(runs, (pl.h, pl.w), self.n)
+        s = 2**lv
+        out = []
+        for mask, start, end, sc, ec in segs:
+            vv, uu = np.nonzero(mask)
+            pad = 3  # coarse pixels
+            box = (max(0, (uu.min() - pad) * s), max(0, (vv.min() - pad) * s),
+                   min(pl.w * s, (uu.max() + 1 + pad) * s), min(pl.h * s, (vv.max() + 1 + pad) * s))
+            box = (box[0], box[1], min(box[2], pano.w), min(box[3], pano.h))
+            t = tg.Target(len(out), start, end, bool(sc), bool(ec), tuple(int(b) for b in box))
+            sub = mask[box[1] // s:box[3] // s, box[0] // s:box[2] // s].astype(np.uint8)
+            t.coarse = cv2.resize(sub, (box[2] - box[0], box[3] - box[1]), interpolation=cv2.INTER_NEAREST) > 0
+            out.append(t)
+        return pano, out
+
+    def build_layers(self, pano, candidates):
+        """Full-resolution silhouette and appearance of each candidate; returns the ones that hold up."""
+        import copy
+
+        from . import targets as tg
+
+        tinfo = [(i, t.start, t.end, t.box) for i, t in enumerate(candidates)]
+        ts = np.arange(self.n)
+        parts = [ts[i::self.workers] for i in range(self.workers)]
+        res = self.pool.map(_layer_task, [(p, self.yaw[p], self.pitch[p], self.f, pano, self.gain_path, tinfo, self.rho)
+                                          for p in parts])
+        keep = []
+        for i, cand in enumerate(candidates):
+            accs = [r[i] for r in res if i in r]
+            if not accs:
+                continue
+            t = copy.copy(cand)
+            S, N, P = (sum(a[j] for a in accs) for j in range(3))
+            tg.finish_target(t, pano, P, N, S, t.coarse)
+            if t.dir is not None and t.radius >= self.min_target_radius:
+                keep.append(t)
+        if len(keep) >= 10:  # leftovers much smaller than the rest are fragments
+            med = np.median([t.radius for t in keep])
+            keep = [t for t in keep if t.radius >= 0.4 * med]
+        keep = [t for t in keep if not self._hud_leak(t, pano)]
+        for i, t in enumerate(keep):
+            t.id = i
+        self.targets, self.targets_pano = keep, pano
+        self.layers_path = self.work / "layers.pkl"
+        tg.save(self.layers_path, pano, keep)
+        return keep
+
+    def target_inverse_depth(self, lv):
+        """Pivot offset / distance of the targets, from their apparent size, taking them to be one-block
+        cubes aligned with the world axes: a unit cube seen from direction e shows an area of
+        |ex| + |ey| + |ez|. Returns 0.0 if there are no targets."""
+        pano, cand = self.find_targets(lv=lv)
+        tl = self.build_layers(pano, cand)
+        if not tl:
+            return 0.0
+        dist = [np.sqrt(np.abs(t.dir).sum() / (np.pi * t.radius**2)) for t in tl]
+        self.log(f"  {len(tl)} targets, distance median {np.median(dist):.2f} blocks "
+                 f"(quartiles {np.percentile(dist, 25):.2f} to {np.percentile(dist, 75):.2f})")
+        return float(PIVOT_OFFSET / np.median(dist))
+
+    def _hud_leak(self, t, pano) -> bool:
+        """Target-coloured HUD text that escapes the screen mask looks like a target while the camera
+        holds still: it sits next to masked HUD pixels and the camera barely moved during its life."""
+        ts = np.arange(t.start, min(t.end, self.n))
+        fwd = cam2world(self.yaw[ts], self.pitch[ts])[:, :, 2]
+        if np.degrees(np.arccos(np.clip(fwd @ fwd.mean(0) / np.linalg.norm(fwd.mean(0)), -1, 1))).max() > 1.0:
+            return False
+        mid = int(ts[len(ts) // 2])
+        C = cam2world(np.array(self.yaw[mid]), np.array(self.pitch[mid]))
+        c = C.T @ t.dir
+        if c[2] <= 0:
+            return False
+        cam = Cam(self.w, self.h, self.f, self.f)
+        x, y = cam.project(c)
+        r = int(np.ceil(self.f * np.tan(t.radius) * 1.5)) + 8
+        x0, y0, x1, y1 = int(x) - r, int(y) - r, int(x) + r, int(y) + r
+        screen = np.load(self.work / "screen_invalid.npy")
+        sub = screen[max(0, y0):max(0, y1), max(0, x0):max(0, x1)]
+        return sub.size > 0 and sub.mean() > 0.2
+
+    def round_layered(self, levels=(0,), split=0):
+        """Align to background + target layers (both must be current: background(0), build_layers)."""
+        y, p, cost, cnt, cov, _, half = align_all(
+            self.pool, self.yaw, self.pitch, self.f, self.model_path, self.gain_path, levels, base=0,
+            layers_path=self.layers_path, split=split, rho=self.rho)
+        move = np.degrees(np.hypot((y - self.yaw) * np.cos(self.pitch), p - self.pitch))
+        self.log(f"  with targets: moved median {np.median(move):.4f} p95 {np.percentile(move, 95):.4f} deg, "
+                 f"cost {np.nanmedian(cost):.3f}")
+        self.yaw, self.pitch, self.cost, self.cov, self.half = y, p, cost, cov, half
+
+    def level_axes(self):
+        """Rotate the trajectory onto the room's axes (see axis_tilt); the background is rebuilt by the
+        next round. Needs a current background."""
+        w, k = axis_tilt(self.B_pano.level(self.B_lv), self.B, self.f, self.yaw, self.pitch,
+                         (self.w, self.h), rho=self.rho)
+        self.log(f"  levelling on the room's edges ({k} views): yaw {np.degrees(w[1]):+.3f}, tilt "
+                 f"{np.degrees(w[0]):+.3f} {np.degrees(w[2]):+.3f} deg")
+        w[1] -= np.radians(90) * np.round(np.median(self.yaw + w[1]) / np.radians(90))  # yaw is modulo 90
+        self.yaw, self.pitch = apply_tilt(self.yaw, self.pitch, w)
+        self._pano = None
+
+    def update_gain(self, frames=None):
+        """Needs the model on disk to be the background at self.B_lv from the last round()."""
+        G, outlier = estimate_gain(self.pool, self.workers, self.yaw, self.pitch, self.f, self.model_path, self.B_lv,
+                                   (self.h, self.w), frames=frames, gain_path=self.gain_path, rho=self.rho)
+        self.version += 1
+        self.gain_path = str(self.work / f"gain_{self.version}.npy")
+        np.save(self.gain_path, G)
+        screen = np.load(self.work / "screen_invalid.npy")
+        new = outlier & ~screen
+        if new.mean() > 0.002:
+            self.log(f"  masking {100 * new.mean():.1f} % more of the screen (persistently unlike the background)")
+            np.save(self.work / "screen_invalid.npy", screen | outlier)
+        return G
+
+    def apply_global(self, g):
+        """Change focal length and stretch the trajectory about its mean (see global_update)."""
+        g = np.clip(g, -0.02, 0.02)
+        cy, cp = float(np.mean(self.yaw)), float(np.mean(self.pitch))
+        self.f *= float(np.exp(g[0]))
+        self.yaw = cy + (self.yaw - cy) * (1 + g[1])
+        self.pitch = cp + (self.pitch - cp) * (1 + g[2])
+        if self.rho is not None and len(g) > 3:
+            self.rho = np.clip(self.rho + g[3:9], 0.0, 0.3)
+
+    def fit_globals(self, lv, max_rounds=14, tol=5e-5, frames=None):
+        """Rounds with shared-parameter updates until they stop moving. The steps shrink geometrically
+        (the panorama only follows the new scale after it is rebuilt), so once the ratio is stable the
+        rest of the series is applied in one go."""
+        hist = []
+        for it in range(max_rounds):
+            _, _, g = self.round(lv, (lv + 1, lv), fit_f=True, frames=frames)
+            hist.append(g)
+            if np.abs(g).max() < tol:
+                break
+            if it % 4 == 3:
+                self.update_gain(frames)
+            if len(hist) >= 3:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    r1, r2 = hist[-1][0] / hist[-2][0], hist[-2][0] / hist[-3][0]
+                if 0.2 < r1 < 0.93 and abs(r1 - r2) < 0.25:
+                    extra = np.clip(hist[-1] * r1 / (1 - r1), -0.01, 0.01)
+                    self.log(f"  extrapolating: log f {extra[0]:+.5f}, stretch {extra[1]:+.5f} {extra[2]:+.5f}")
+                    self.apply_global(extra)
+                    hist = []
+
+
+def _presence_task(args):
+    """Per frame, the state of each panorama pixel in view at level lv: 1 target colour, 0 background,
+    255 unknown (hidden by hand/HUD, or neither target colour nor background-like)."""
+    from .targets import UNKNOWN
+
+    ts, yaw, pitch, f, pano, lv, model_path, gain_path, thr, rho = args
+    cam = _cam(f).level(lv)
+    pl = pano.level(lv)
+    dirs = _dirs(pl)
+    inv_map = _inv(pl, rho)
+    gain = _gain(gain_path)
+    bg = _model(model_path, (0,))  # stored at level lv
+    out = []
+    for i, t in enumerate(ts):
+        g = downscale(frame_image(t, gain), lv)
+        inv = downscale(frame_invalid(t, use_targets=True).astype(np.float32), lv)
+        tb = downscale(((_G["bits"][t] & BIT_TARGET) > 0).astype(np.float32), lv)
+        C = cam2world(np.array(yaw[i]), np.array(pitch[i]))
+        box, val, ok = splat(g, inv, C, cam, pl, dirs, inv_map)
+        u0, v0, u1, v1 = box
+        x, y = pano_to_frame_maps(dirs, box, C, cam, inv_map)
+        pres = cv2.remap(tb, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        b, bv = bg.img[v0:v1, u0:u1], bg.valid[v0:v1, u0:u1] > 0
+        state = np.full(val.shape, UNKNOWN, np.uint8)
+        state[ok & (pres < 0.05) & ((np.abs(val - b) < thr) | ~bv)] = 0
+        state[ok & (pres > 0.5)] = 1
+        out.append((t, box, state))
+    return out
+
+
+def _layer_task(args):
+    """Sums inside each target's box over its life: presence-weighted intensity, frames observed,
+    target-colour presence."""
+    ts, yaw, pitch, f, pano, gain_path, tinfo, rho = args  # tinfo: [(key, start, end, box)]
+    cam = _cam(f)
+    dirs = _dirs(pano)
+    inv_map = _inv(pano, rho)
+    gain = _gain(gain_path)
+    acc = {}
+    for i, t in enumerate(ts):
+        alive = [ti for ti in tinfo if ti[1] <= t < ti[2]]
+        if not alive:
+            continue
+        g = frame_image(t, gain)
+        inv = frame_invalid(t, use_targets=True).astype(np.float32)
+        tb = ((_G["bits"][t] & BIT_TARGET) > 0).astype(np.float32)
+        C = cam2world(np.array(yaw[i]), np.array(pitch[i]))
+        for k, _, _, box in alive:
+            x, y = pano_to_frame_maps(dirs, box, C, cam, inv_map)
+            val = cv2.remap(g, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            bad = cv2.remap(inv, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1)
+            pres = cv2.remap(tb, x, y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            ok = (bad < 0.01) & (x > 0.5) & (y > 0.5) & (x < cam.w - 1.5) & (y < cam.h - 1.5)
+            if k not in acc:
+                acc[k] = [np.zeros(val.shape, np.float32) for _ in range(3)]
+            pres = np.where(ok, pres, 0)
+            acc[k][0] += pres * val
+            acc[k][1] += ok
+            acc[k][2] += pres
+    return acc
+
+
+def checker(h, w, block):
+    yy, xx = np.mgrid[0:h, 0:w]
+    return ((yy // block + xx // block) % 2).astype(bool)
+
+
+def decode_full(video, work, i0: int, i1: int, target_hsv=(12, 35, 120, 80), lowsat: int = 50):
+    """Full-resolution grayscale frames [i0, i1) plus per-pixel class bits, as memmaps in work."""
+    cap = cv2.VideoCapture(str(video))
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    n = i1 - i0
+    gray = np.lib.format.open_memmap(work / "full_gray.npy", "w+", np.uint8, (n, h, w))
+    bits = np.lib.format.open_memmap(work / "full_bits.npy", "w+", np.uint8, (n, h, w))
+    h0, h1, s0, v0 = target_hsv
+    for i in range(i1):
+        ok, fr = cap.read()
+        if not ok:
+            raise SystemExit("video ended early while decoding at full resolution")
+        if i < i0:
+            continue
+        hsv = cv2.cvtColor(fr, cv2.COLOR_BGR2HSV)
+        hh, ss, vv = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+        gray[i - i0] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+        bits[i - i0] = ((ss < lowsat) * BIT_LOWSAT) | (((hh >= h0) & (hh <= h1) & (ss >= s0) & (vv >= v0)) * BIT_TARGET)
+    gray.flush()
+    bits.flush()
+    return n, h, w
+
+
+def screen_mask(hud: np.ndarray, w: int, h: int) -> np.ndarray:
+    """HUD mask at full resolution. Text lines are closed sideways so that changing digits between
+    static glyphs (scores, timers) are covered too."""
+    m = cv2.resize(hud.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+    k = max(3, round(w / 1280 * 41)) | 1
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((max(3, k // 5) | 1, k), np.uint8))
+    return cv2.dilate(m, np.ones((5, 5), np.uint8)) > 0
+
+
+PIVOT_OFFSET = 0.1  # blocks: Minecraft before 1.14 renders first person from this far behind the eye
+
+
+def run(work, yaw, pitch, fov0, workers, log=print, targets=True, axes=True, fov_fixed=None, pivot=None):
+    """Full refinement. yaw, pitch (rad) and fov0 (deg) come from the first solution; work holds
+    full_gray.npy, full_bits.npy and screen_invalid.npy.
+
+    axes: the scene is axis-aligned (Minecraft), so level the solution on its edges and make yaw 0 face
+    along a world axis.
+    fov_fixed: vertical FOV in degrees if it is known; otherwise it is fitted.
+    pivot: None for a camera that turns about its own centre. For Minecraft before 1.14 (camera 0.1
+    blocks behind the pivot): the distance of the scene in blocks, or "auto" to take it from the size of
+    the targets, assuming they are one-block cubes. Returns a dict."""
+    from multiprocessing import get_context
+
+    with get_context("spawn").Pool(workers, _init, (str(work),)) as pool:
+        S = Solver(pool, workers, work, yaw, pitch, f_of(fov0, np.load(work / "full_gray.npy", mmap_mode="r").shape[1]), log)
+        n, h, w = S.n, S.h, S.w
+        lc = max(1, int(round(np.log2(w / 320))))
+        sub = np.arange(0, n, max(1, n // 1000))
+        log("refine: coarse alignment and screen-fixed gain (vignette)")
+        for _ in range(3):
+            S.round(lc, (lc + 2, lc + 1, lc), frames=sub)
+            S.round(lc, (lc + 1, lc), frames=sub)
+            S.update_gain(sub)
+
+        costs = {}
+        if fov_fixed is not None:
+            f = f_of(fov_fixed, h)
+            S.fix_f = True
+        else:
+            log("refine: field-of-view scan")
+            sub4 = np.arange(0, n, max(1, n // 500))
+
+            def ev(fov):
+                f = f_of(fov, h)
+                s = S.f / f  # angles from image motion scale like 1/f
+                traj = (S.yaw.mean() + (S.yaw - S.yaw.mean()) * s, S.pitch.mean() + (S.pitch - S.pitch.mean()) * s)
+                for r in range(3):
+                    c, traj, _ = S.round(lc + 1, (lc + 3, lc + 2, lc + 1) if r == 0 else (lc + 2, lc + 1), frames=sub4,
+                                         traj=traj, f=f, quiet=True)
+                costs[fov] = c
+                log(f"  fov {fov:g}: cost {c:.4f}")
+
+            c0 = float(np.clip(round(fov_of(S.f, h)), 45, 115))
+            for fov in c0 + np.arange(-15, 16, 5.0):
+                ev(float(fov))
+            while True:
+                best = min(costs, key=costs.get)
+                if best == min(costs) and best > 25:
+                    ev(best - 5)
+                elif best == max(costs) and best < 135:
+                    ev(best + 5)
+                else:
+                    break
+            a, b, c = costs.get(best - 5), costs[best], costs.get(best + 5)
+            fov = best if a is None or c is None else best + 2.5 * (a - c) / (a - 2 * b + c)
+            log(f"  scan minimum at {fov:.2f} deg")
+            f = f_of(fov, h)
+        s = S.f / f
+        S.yaw = S.yaw.mean() + (S.yaw - S.yaw.mean()) * s
+        S.pitch = S.pitch.mean() + (S.pitch - S.pitch.mean()) * s
+        S.f = f
+        S._pano = None
+        log("refine: all frames; focal length and angular scale together")
+        S.round(lc, (lc + 2, lc + 1, lc))
+        S.fit_globals(lc)
+        S.update_gain()
+        for lv in range(lc - 1, 0, -1):
+            S.fit_globals(lv, max_rounds=6)
+            S.update_gain()
+        if axes:
+            S.level_axes()
+        if pivot is not None:
+            inv = S.target_inverse_depth(lc) if pivot == "auto" else PIVOT_OFFSET / float(pivot)
+            if inv:
+                log(f"refine: camera {PIVOT_OFFSET} blocks behind its pivot, scene {PIVOT_OFFSET / inv:.2f} blocks away")
+                S.rho = np.full(6, inv)
+                S.fit_globals(1, max_rounds=8)
+                S.update_gain()
+            else:
+                log("refine: no targets to take the scene distance from; assuming a camera turning about its centre")
+        # the focal length fitted at reduced resolution comes out slightly long; finish at full
+        # resolution, on a subset of frames to keep it affordable
+        S.fit_globals(0, max_rounds=6, frames=np.arange(0, n, max(1, n // 600)))
+        S.round(0, (1, 0))
+        S.round(0, (0,), split=0 if targets else 64)
+        tlist, tpano = [], None
+        if targets:
+            log("refine: targets")
+            tpano, cand = S.find_targets(lv=lc)
+            S.background(0)
+            tlist = S.build_layers(tpano, cand)
+            log(f"  {len(tlist)} targets")
+            if tlist:
+                S.round_layered((0,))
+                S.background(0)
+                tpano, cand = S.find_targets(lv=lc)
+                tlist = S.build_layers(tpano, cand)
+                S.round_layered((0,), split=64)
+                S.background(0)
+                tlist = S.build_layers(tpano, cand)
+                log(f"  {len(tlist)} targets")
+            else:
+                S.round(0, (0,), split=64)
+        tilt = np.zeros(3)
+        if axes:
+            tilt, _ = axis_tilt(S.B_pano, S.B, S.f, S.yaw, S.pitch, (S.w, S.h), rho=S.rho)
+            log(f"  leftover offset to the room's axes: yaw {np.degrees(tilt[1]):+.3f}, tilt {np.degrees(tilt[0]):+.3f} "
+                f"{np.degrees(tilt[2]):+.3f} deg")
+        gain = np.load(S.gain_path)
+        return {"tilt_left": tilt, "pivot_inv_depth": None if S.rho is None else float(S.rho[0]), "yaw": S.yaw, "pitch": S.pitch, "f": S.f, "fov": fov_of(S.f, h), "cost": S.cost, "cov": S.cov,
+                "half": S.half, "gain": gain, "B": S.B, "pano": S.B_pano, "targets": tlist, "targets_pano": tpano,
+                "fov_scan": sorted(costs.items())}
+
+
+def axis_tilt(pano: Pano, B, f, yaw, pitch, size, n_views: int = 80, width: int = 640, rho=None):
+    """Small rotation (world-frame rotation vector, rad) that takes the solution's axes onto the room's,
+    from straight edges in clean views rendered from the panorama B (given at any pyramid level, with
+    its own pano grid). The y component is the yaw offset, known modulo 90 degrees. Also returns the
+    number of views used.
+
+    The mosaic fixes the vertical axis only weakly (it shows up as a need for roll between views far
+    apart in yaw), so the solution can sit tilted by some tenths of a degree; the vanishing points of the
+    room's edges pin it down."""
+    from . import manhattan as mh
+
+    w, h = size
+    lv = int(round(np.log2(w / width)))
+    cam = Cam(w, h, f, f).level(lv)
+    img, valid = np.nan_to_num(B), np.isfinite(B).astype(np.float32)
+    rows = []
+    for t in np.linspace(0, len(yaw) - 1, n_views).astype(int):
+        y, p = yaw[t], pitch[t]
+        u, v = frame_to_pano_maps(cam, cam2world(np.array(y), np.array(p)), pano, rho)
+        view = cv2.remap(img, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        ok = cv2.remap(valid, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0.999
+        seg = mh.segments(view.clip(0, 255).astype(np.uint8), cv2.erode(ok.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0)
+        c = ((cam.w - 1) / 2, (cam.h - 1) / 2)
+        fit = mh.orient(seg, cam.fx, *c, y, p, search=45.0, psearch=8.0, step=1.0)
+        if fit is not None and fit[2] >= 0.5:
+            fit = mh.orient(seg, cam.fx, *c, fit[0], fit[1], search=1.5, psearch=1.5, step=0.25)
+            rows.append((y, p, np.angle(np.exp(4j * (fit[0] - y))) / 4, fit[1] - p))
+    if len(rows) < 8:
+        return np.zeros(3), len(rows)
+    r = np.array(rows)
+    y0 = np.angle(np.exp(4j * r[:, 2]).mean()) / 4  # circular mean modulo 90
+    dyaw = np.angle(np.exp(4j * (r[:, 2] - y0))) / 4
+    # small world rotation w: d pitch = wz sin(yaw) - wx cos(yaw); d yaw = wy - tan(pitch) (wz cos(yaw) + wx sin(yaw))
+    sy, cy, tp = np.sin(r[:, 0]), np.cos(r[:, 0]), np.tan(r[:, 1])
+    A = np.concatenate([np.stack([-cy, np.zeros_like(cy), sy], 1), np.stack([-tp * sy, np.ones_like(sy), -tp * cy], 1)])
+    b = np.concatenate([r[:, 3], dyaw])
+    wgt = np.ones(len(b))
+    for _ in range(5):  # a few rounds of reweighting against bad edge fits
+        sol = np.linalg.lstsq(A * wgt[:, None], b * wgt, rcond=None)[0]
+        res = b - A @ sol
+        sc = max(1.4826 * np.median(np.abs(res)), 1e-4)
+        wgt = 1 / (1 + (res / (2 * sc)) ** 2)
+    sol[1] += y0
+    return sol, len(rows)
+
+
+def apply_tilt(yaw, pitch, w):
+    """Rotate every camera by the world-frame rotation vector w; returns new yaw, pitch (roll dropped)."""
+    from scipy.spatial.transform import Rotation
+
+    fwd = cam2world(yaw, pitch)[:, :, 2] @ Rotation.from_rotvec(w).as_matrix().T
+    return np.unwrap(np.arctan2(fwd[:, 0], fwd[:, 2])), np.arcsin(np.clip(fwd[:, 1], -1, 1))
+
+
+def shift_yaw(r: dict, dy: float):
+    """Rotate the whole solution about the vertical axis (trajectory, panoramas, targets)."""
+    r["yaw"] = r["yaw"] + dy
+    seen = set()
+    for key in ("pano", "targets_pano"):
+        pn = r.get(key)
+        if pn is not None and id(pn) not in seen:
+            pn.yaw0 += dy
+            seen.add(id(pn))
+    c, s_ = np.cos(dy), np.sin(dy)
+    R = np.array([[c, 0, s_], [0, 1, 0], [-s_, 0, c]])
+    for t in r["targets"]:
+        t.dir = R @ t.dir
+
+
+def frame_sd(r: dict) -> np.ndarray:
+    """Per-frame noise estimate (deg) for yaw and pitch: the fit's formal standard deviations, scaled so
+    that they agree overall with the split-half differences."""
+    formal = np.degrees(np.sqrt(np.clip(np.array([np.diag(c) for c in r["cov"]]), 0, None)))
+    half = np.degrees(r["half"])
+    ok = np.isfinite(half).all(1) & np.isfinite(formal).all(1) & (formal > 0).all(1)
+    if ok.sum() < 20:
+        return formal
+    k = np.median(np.abs(half[ok]) / 2 / formal[ok], 0) / 0.6745
+    return formal * k

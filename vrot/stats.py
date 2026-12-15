@@ -1,8 +1,10 @@
 """Aim statistics from a solved vrot run: targets, hits, clicks and per-shot metrics.
 
-Targets are coloured blobs that are static in the world (Minecraft aim-trainer cubes). Using the solved
-camera rotation, each detection becomes a world direction, so detections of the same target link up
-even across occlusion, and a target that vanishes while in view under the crosshair counts as hit.
+Targets are coloured objects that are static in the world (Minecraft aim-trainer cubes). A refined run
+has them in targets.pkl, each with its exact silhouette and life span (see targets.py); "on target" then
+means the crosshair is inside the silhouette, which is what the game's hit test checks. Without that
+file (vrot --no-refine) blobs are tracked here and a target is treated as a disc of equal area.
+A target that vanishes with the crosshair on it counts as hit.
 
 Clicks come from a keystroke-overlay mouse box when there is one (--lmb-box), else from the
 first-person arm swing (each swing start = an attack sent one tick earlier; clicks in the first half of
@@ -84,7 +86,7 @@ def detect(frame, static, hsv_range, f, cx, cy):
 def track_targets(video, C, f, static, hsv_range, hand_zone):
     cap = cv2.VideoCapture(str(video))
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    cx, cy = W / 2, H / 2
+    cx, cy = (W - 1) / 2, (H - 1) / 2
     targets: list[Target] = []
     t = 0
     while t < len(C):
@@ -207,13 +209,19 @@ def local_xy(c, d):
     return np.degrees(np.stack([dy * np.cos(pit_d), pit_c - pit_d], -1))
 
 
-def shot_metrics(t_start, t_click, tg, xh, fps):
-    """xh: (n, 3) crosshair world directions."""
+def shot_metrics(t_start, t_click, tg, xh, fps, shape=None):
+    """xh: (n, 3) crosshair world directions. shape: (pano, yaw, pitch) in rad to test against the
+    target's real silhouette instead of a disc."""
     seg = np.arange(t_start, t_click + 1)
     xy = local_xy(xh[seg], tg.dir)
     dist = np.hypot(xy[:, 0], xy[:, 1])
     r = np.degrees(tg.radius)
     on = dist <= r
+    outline = None
+    if shape is not None:
+        pano, yaw, pitch = shape
+        on = tg.contains(pano, yaw[seg], pitch[seg])
+        outline = local_xy(tg.outline_dirs(pano), tg.dir)
     first_on = int(np.argmax(on)) if on.any() else None
     # dwell = length of the on-target run that ends at the click
     dwell = 0
@@ -225,11 +233,14 @@ def shot_metrics(t_start, t_click, tg, xh, fps):
     start_vec = xy[0]
     d0 = float(np.hypot(*start_vec))
     overshoot = 0.0
+    extent = r  # how far the target reaches from its centre on the far side of the flick
     if d0 > 1e-6:
         u = start_vec / d0  # from target towards the start point
         proj = xy @ u  # > 0: still on the start side; < 0: past the centre
         reached = first_on if first_on is not None else len(xy) - 1
         overshoot = float(max(0.0, -proj[reached:].min()))
+        if outline is not None:
+            extent = float((outline @ -u).max())
     steps = np.hypot(*np.diff(xy, axis=0).T)
     path = float(steps.sum())
     speed = steps * fps
@@ -240,11 +251,14 @@ def shot_metrics(t_start, t_click, tg, xh, fps):
         "time_on_target_ms": round(on.sum() / fps * 1000, 1),
         "settle_ms": None if first_on is None else round((len(seg) - 1 - first_on) / fps * 1000, 1),
         "overshoot_past_center_deg": round(overshoot, 2),
-        "overshoot_past_edge_deg": round(max(0.0, overshoot - r), 2),
+        "overshoot_past_edge_deg": round(max(0.0, overshoot - extent), 2),
+        "target_extent_deg": round(extent, 2),
         "target_entries": entries,
         "click_error_deg": round(float(dist[-1]), 2),
         "click_error_rel": round(float(dist[-1] / r), 2),
         "on_target_at_click": bool(on[-1]),
+        "edge_margin_at_click_deg": None if shape is None else round(float(np.degrees(
+            tg.edge_distance(shape[0], shape[1][t_click], shape[2][t_click]))), 2),
         "path_efficiency": round(d0 / path, 3) if path > 0 else None,
         "peak_speed_dps": round(float(speed.max()), 0) if len(speed) else 0.0,
         "target_radius_deg": round(r, 2),
@@ -261,6 +275,7 @@ def main(argv=None):
     p.add_argument("--latency-ms", type=float, default=0,
                    help="click -> visible hit delay; by default measured from seen clicks vs hits")
     p.add_argument("--hit-window-ms", type=float, default=250, help="max click -> hit-registration delay")
+    p.add_argument("--track", action="store_true", help="ignore targets.pkl and track target blobs here (old method)")
     args = p.parse_args(argv)
 
     summ = json.loads((args.out / "summary.json").read_text())
@@ -284,19 +299,38 @@ def main(argv=None):
     hand[int(0.45 * H):, int(0.55 * W):] = True  # where the held item / arm lives
     hsv = tuple(int(v) for v in args.target_hsv.split(","))
 
-    targets = track_targets(args.video, C, f, static, hsv, hand)
-
-    # hits: target vanished while the crosshair was on/near it
+    win = int(round(args.hit_window_ms / 1000 * fps))
+    yaw_r, pit_r = np.radians(rows["yaw_deg"]), np.radians(rows["pitch_deg"])
+    shape = None
+    unseen = 0
     hits = []
-    for tg in targets:
-        t_last = tg.frames[-1]
-        dist = np.arccos(np.clip(xh[t_last] @ tg.dir, -1, 1))
-        if tg.end < len(C) - 2 and dist < 1.5 * tg.radius:
-            tg.hit = True
-            hits.append((tg.end, tg))
+    if (args.out / "targets.pkl").exists() and not args.track:
+        from . import targets as tgs
+
+        pano, targets = tgs.load(args.out / "targets.pkl")
+        shape = (pano, yaw_r, pit_r)
+        for tg in targets:
+            tg.frames = [tg.start, tg.end - 1]
+            if tg.end >= len(C) - 2:
+                continue
+            if tg.end_censored:  # went while hidden (arm, HUD, out of view): no usable hit time
+                unseen += 1
+                continue
+            # hit = it vanished with the crosshair on or right next to it shortly before
+            w = np.arange(max(tg.start, tg.end - win - 1), tg.end)
+            if np.degrees(tg.edge_distance(pano, yaw_r[w], pit_r[w]).max()) > -0.3 * np.degrees(tg.radius):
+                hits.append((tg.end, tg))
+    else:
+        targets = track_targets(args.video, C, f, static, hsv, hand)
+        # hits: target vanished while the crosshair was on/near it
+        for tg in targets:
+            t_last = tg.frames[-1]
+            dist = np.arccos(np.clip(xh[t_last] @ tg.dir, -1, 1))
+            if tg.end < len(C) - 2 and dist < 1.5 * tg.radius:
+                tg.hit = True
+                hits.append((tg.end, tg))
     hits.sort(key=lambda x: x[0])
 
-    win = int(round(args.hit_window_ms / 1000 * fps))
     if args.lmb_box:
         clicks, source = lmb_onsets(args.video, [int(v) for v in args.lmb_box.split(",")], len(C)), "keystroke overlay"
     elif not args.no_arm:
@@ -335,7 +369,11 @@ def main(argv=None):
         t_start = max(prev_click if prev_click is not None else tg.frames[0], tg.frames[0] - int(0.5 * fps))
         if t_click - t_start < 2:
             continue
-        m = shot_metrics(t_start, t_click, tg, xh, fps)
+        m = shot_metrics(t_start, t_click, tg, xh, fps, shape)
+        if shape is not None:
+            # the game tests the hit on the client tick after the click, up to 50 ms later
+            tick = np.arange(t_click, min(len(C), t_click + int(round(0.05 * fps)) + 1))
+            m["on_target_within_tick"] = bool(tg.contains(shape[0], yaw_r[tick], pit_r[tick]).any())
         shots.append({"shot": len(shots) + 1, "target": tg.id, "click_timing": how, "start_frame": t_start,
                       "click_frame": t_click,
                       "hit_frame": t_hit, "time_s": round(t_click / fps, 3),
@@ -363,6 +401,8 @@ def main(argv=None):
         "hits_with_seen_click": sum(s["click_timing"] == "seen" for s in shots),
         "hits": len(shots),
         "targets_tracked": len(targets),
+        "target_shape": "silhouette" if shape is not None else "disc of equal area",
+        "targets_vanished_unseen": unseen,
         "clicks": None if clicks is None else int(len(in_run)),
         "missed_clicks": None if clicks is None else int(len([c for c in in_run if c not in used_clicks])),
         "click_to_hit_latency_ms_median": (round(float(np.median(latencies)), 1) if latencies
@@ -376,6 +416,8 @@ def main(argv=None):
                                        "path_efficiency", "peak_speed_dps", "target_radius_deg")},
         "mean": {k: mean(k) for k in ("target_entries", "click_error_deg")},
         "share_on_target_at_click": round(float(np.mean([s["on_target_at_click"] for s in shots])), 3),
+        "share_on_target_within_tick": (round(float(np.mean([s["on_target_within_tick"] for s in shots])), 3)
+                                        if shape is not None else None),
         "share_overshot_edge": round(float(np.mean([s["overshoot_past_edge_deg"] > 0 for s in shots])), 3),
     }
     if clicks is not None and len(shots) > 1 and args.lmb_box:

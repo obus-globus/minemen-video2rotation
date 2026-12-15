@@ -38,7 +38,7 @@ def _residual_fn(A: Pyramid, B: Pyramid, lv: int, f0: float, fit_f: bool):
 
     def res(p):
         f = f0 * s * (np.exp(p[3]) if fit_f else 1.0)
-        K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]])
+        K = np.array([[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1]])
         Hm = K @ Rotation.from_rotvec(p[:3]).as_matrix() @ np.linalg.inv(K)
         flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
         wb = cv2.warpPerspective(b, Hm, (w, h), flags=flags, borderValue=0)

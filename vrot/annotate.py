@@ -33,11 +33,15 @@ def world_dir(yaw_deg, pitch_deg):
     return np.array([np.cos(p) * np.sin(y), np.sin(p), np.cos(p) * np.cos(y)])
 
 
+PIVOT = 0.0  # camera-behind-pivot offset / scene distance (summary.json "pivot_inv_depth"); 0 = none
+
+
 def project(C, d, f, cx, cy):
     r = C.T @ d
     if r[2] <= 0.05:
         return None
-    return np.array([f * r[0] / r[2] + cx, f * r[1] / r[2] + cy])
+    z = r[2] + PIVOT  # the camera centre sits behind the pivot the directions are measured from
+    return np.array([f * r[0] / z + cx, f * r[1] / z + cy])
 
 
 def clip_line(img, a, b, color, thick, arrow=False):
@@ -95,6 +99,18 @@ def draw_overshoot(img, C_now, xh, start, now, tdir, r_deg, f, cx, cy, fade=1.0)
         org = (int(p[0]) + 10, int(p[1]) + 22)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
         cv2.putText(img, txt, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
+
+
+def draw_target(img, C_now, outline, centre, radius, f, cx, cy):
+    """Target marker: its silhouette outline when known, else a circle of equal area."""
+    if outline is not None:
+        r = outline @ C_now  # world -> camera
+        if (r[:, 2] > 0.05).all():
+            z = r[:, 2] + PIVOT
+            pts = np.stack([f * r[:, 0] / z + cx, f * r[:, 1] / z + cy], 1)
+            cv2.polylines(img, [np.round(pts).astype(np.int32)], True, GREEN, 2, cv2.LINE_AA)
+            return
+    cv2.circle(img, tuple(int(v) for v in centre), int(f * np.tan(radius)), GREEN, 2, cv2.LINE_AA)
 
 
 def label(img, text_lines, anchor, col, fade=1.0):
@@ -176,6 +192,8 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     summ = json.loads((args.out / "summary.json").read_text())
+    global PIVOT
+    PIVOT = summ.get("pivot_inv_depth") or 0.0
     rows = np.genfromtxt(args.out / "rotations.csv", delimiter=",", names=True)
     fps = summ["fps"]
     t, yaw, pitch = rows["time_s"], rows["yaw_deg"], rows["pitch_deg"]
@@ -194,11 +212,20 @@ def main(argv=None):
     s_dir = [world_dir(float(s["target_yaw_deg"]), float(s["target_pitch_deg"])) for s in shots]
     s_rad = [np.radians(float(s["target_radius_deg"])) for s in shots]
     s_reach = [None if s["time_to_target_ms"] in ("", "None") else float(s["time_to_target_ms"]) for s in shots]
+    # how far the target reaches along the flick: the disc radius, or the real silhouette's extent
+    s_ext = [float(s.get("target_extent_deg") or s["target_radius_deg"]) for s in shots]
+    s_outline = [None] * len(shots)
+    if shots and (args.out / "targets.pkl").exists():
+        from . import targets as tgs
+
+        pano, tlist = tgs.load(args.out / "targets.pkl")
+        by_id = {tg.id: tg for tg in tlist}
+        s_outline = [by_id[int(s["target"])].outline_dirs(pano) if int(s["target"]) in by_id else None for s in shots]
 
     cap = cv2.VideoCapture(str(args.video))
     W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     f = H / 2 / np.tan(np.radians(summ["vfov_deg"] / 2))
-    cx, cy = W / 2, H / 2
+    cx, cy = (W - 1) / 2, (H - 1) / 2
     ph = 0 if args.no_graphs else 260
     tmp = args.out / "annotated_tmp.mp4"
     vw = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H + ph))
@@ -225,10 +252,9 @@ def main(argv=None):
                 if k + 1 < len(shots):
                     clip_line(img, cur_t, project(C[i], s_dir[k + 1], f, cx, cy), CYAN, 2, arrow=True)
                 if cur_t is not None:
-                    rpx = int(f * np.tan(s_rad[k]))
-                    cv2.circle(img, tuple(int(v) for v in cur_t), rpx, GREEN, 2, cv2.LINE_AA)
+                    draw_target(img, C[i], s_outline[k], cur_t, s_rad[k], f, cx, cy)
                 if args.overshoot:
-                    draw_overshoot(img, C[i], xh, s_start[k], i, s_dir[k], np.degrees(s_rad[k]), f, cx, cy)
+                    draw_overshoot(img, C[i], xh, s_start[k], i, s_dir[k], s_ext[k], f, cx, cy)
                 if args.target_labels and cur_t is not None:
                     edge = cur_t + np.array([f * np.tan(s_rad[k]), 0])
                     label(img, target_text(k + 1, s_start[k], i, s_click[k], s_reach[k], fps), edge, YELLOW)
@@ -242,7 +268,7 @@ def main(argv=None):
             # keep the previous shot's overshoot on screen briefly after its click
             if args.overshoot and 0 < k <= len(shots) and i - s_click[k - 1] <= hold:
                 draw_overshoot(img, C[i], xh, s_start[k - 1], s_click[k - 1], s_dir[k - 1],
-                               np.degrees(s_rad[k - 1]), f, cx, cy, fade=1 - (i - s_click[k - 1]) / (hold + 1))
+                               s_ext[k - 1], f, cx, cy, fade=1 - (i - s_click[k - 1]) / (hold + 1))
             # trail of the crosshair, in current view
             pts = [project(C[i], C[j][:, 2], f, cx, cy) for j in range(max(0, i - trail), i + 1)]
             for a, b, j in zip(pts[:-1], pts[1:], range(len(pts))):
